@@ -644,3 +644,386 @@ async fn cancel_queued_prompt_is_idempotent() {
         .count();
     assert_eq!(cancels, 2);
 }
+
+async fn spawn_async_mock_gateway<F, Fut>(handler: F) -> (String, RpcLog)
+where
+    F: Fn(String, Value) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = std::result::Result<Value, (i64, String)>> + Send + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let log: RpcLog = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&log);
+    let handler = Arc::new(handler);
+
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let recorded = Arc::clone(&recorded);
+            let handler = Arc::clone(&handler);
+            tokio::spawn(async move {
+                let Ok(ws) = accept_hdr_async(stream, |req: &Request, mut resp: Response| {
+                    if let Some(proto) = req.headers().get("sec-websocket-protocol") {
+                        if let Ok(value) = proto.to_str() {
+                            let first = value.split(',').next().unwrap_or("").trim();
+                            if !first.is_empty() {
+                                if let Ok(hv) = first.parse() {
+                                    resp.headers_mut().insert("sec-websocket-protocol", hv);
+                                }
+                            }
+                        }
+                    }
+                    Ok(resp)
+                })
+                .await
+                else {
+                    return;
+                };
+                let (mut tx, mut rx) = ws.split();
+                let ready = json!({
+                    "jsonrpc": "2.0",
+                    "method": "gateway.ready",
+                    "params": {"session_authority": true}
+                });
+                if tx
+                    .send(Message::Text(format!("{ready}\n").into()))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let tx = Arc::new(tokio::sync::Mutex::new(tx));
+                while let Some(Ok(Message::Text(txt))) = rx.next().await {
+                    for frame in parse_ndjson_frames(&txt).unwrap() {
+                        if let IncomingFrame::ServerRequest(req) = frame {
+                            let params = req.params.clone().unwrap_or(Value::Null);
+                            recorded
+                                .lock()
+                                .unwrap()
+                                .push((req.method.clone(), params.clone()));
+                            let tx = Arc::clone(&tx);
+                            let handler = Arc::clone(&handler);
+                            tokio::spawn(async move {
+                                let resp = match handler(req.method, params).await {
+                                    Ok(val) => RpcResponse::ok(req.id, val),
+                                    Err((code, msg)) => RpcResponse::err(req.id, code, msg, None),
+                                };
+                                let line = resp.to_ndjson_line().unwrap();
+                                let _ = tx.lock().await.send(Message::Text(line.into())).await;
+                            });
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    (format!("http://{addr}"), log)
+}
+
+#[tokio::test]
+async fn create_direct_chat_top_level_and_nested_info_stored_id_resolve_selection_to_surviving_chat(
+) {
+    let dir = tempdir().unwrap();
+    let store =
+        LocalIndexStore::open_at(dir.path().join("index.sqlite3"), MasterKey::generate()).unwrap();
+    let engine = Arc::new(
+        HomiesEngine::new(
+            Arc::new(MemoryKeyStore::new()),
+            store,
+            MasterKey::generate(),
+        )
+        .unwrap(),
+    );
+
+    let phase = Arc::new(Mutex::new(0u8));
+    let phase_ref = Arc::clone(&phase);
+    let (url, _) = spawn_async_mock_gateway(move |method, params| {
+        let current_phase = *phase_ref.lock().unwrap();
+        async move {
+            match method.as_str() {
+                "session.create" => match current_phase {
+                    0 => Ok(json!({
+                        "session_id": "rt-top-1",
+                        "stored_session_id": "stored-top-1",
+                        "info": {
+                            "stored_session_id": "ignored-fallback",
+                            "model": "gpt-5"
+                        }
+                    })),
+                    1 => Ok(json!({
+                        "session_id": "rt-nested-2",
+                        "stored_session_id": null,
+                        "info": {
+                            "stored_session_id": "stored-nested-2",
+                            "model": "claude-sonnet-4-5",
+                            "provider": "anthropic"
+                        }
+                    })),
+                    _ => Ok(json!({
+                        "session_id": "rt-staged-3",
+                        "stored_session_id": null,
+                        "info": { "stored_session_id": "" }
+                    })),
+                },
+                "profiles.list" => Ok(json!({"profiles": [{"name": "default", "active": true}]})),
+                "model.options" => Ok(json!({"providers": []})),
+                "subagent.list" => Ok(json!([])),
+                "session.list" => match (current_phase, params["scope"].as_str()) {
+                    (0, Some("stored")) => Ok(json!({
+                        "sessions": [{"id": "stored-top-1", "title": null, "started_at": null}]
+                    })),
+                    (0, Some("live")) => Ok(json!([
+                        {"session_id": "rt-top-1", "resolved_id": "stored-top-1", "running": false}
+                    ])),
+                    (1, Some("stored")) => Ok(json!({"sessions": []})),
+                    (1, Some("live")) => Ok(json!([
+                        {"session_id": "rt-nested-2", "running": false}
+                    ])),
+                    (_, Some("stored")) => Ok(json!({"sessions": []})),
+                    (_, Some("live")) => Ok(json!([
+                        {
+                            "session_id": "rt-staged-3",
+                            "resolved_id": "stored-promoted-3",
+                            "running": false
+                        }
+                    ])),
+                    other => panic!("unexpected session.list: {other:?}"),
+                },
+                _ => Err((-32601, "unused".to_string())),
+            }
+        }
+    })
+    .await;
+    attach_mock_gateway(&engine, "gw", &url).await;
+
+    // 1. Top-level `stored_session_id` resolves selection to a surviving canonical chat.
+    engine
+        .dispatch(CoreCommand::CreateDirectChat {
+            gateway_id: "gw".into(),
+            profile: Some("default".into()),
+            title: None,
+            model: None,
+            reasoning_effort: None,
+            intent_id: Some("create-top".into()),
+        })
+        .await
+        .unwrap();
+    {
+        let st = engine.state.read().await;
+        let selected = st.open_conversation_id.as_deref().unwrap();
+        assert_eq!(selected, "dm:inst-1:stored-top-1");
+        let chat = st
+            .direct_chats
+            .get(selected)
+            .expect("selected conversation must survive sync");
+        assert_eq!(chat.session_id, "stored-top-1");
+        assert_eq!(chat.runtime_session_id.as_deref(), Some("rt-top-1"));
+        assert!(!st.direct_chats.contains_key("dm:inst-1:rt-top-1"));
+        assert_eq!(
+            st.resolve_direct_id("dm:inst-1:rt-top-1"),
+            "dm:inst-1:stored-top-1"
+        );
+    }
+
+    // 2. Nested `info.stored_session_id` fallback resolves selection to a surviving canonical chat
+    //    even when pre-first-prompt `session.list` only echoes the live runtime id.
+    *phase.lock().unwrap() = 1;
+    engine
+        .dispatch(CoreCommand::CreateDirectChat {
+            gateway_id: "gw".into(),
+            profile: Some("default".into()),
+            title: None,
+            model: None,
+            reasoning_effort: None,
+            intent_id: Some("create-nested".into()),
+        })
+        .await
+        .unwrap();
+    {
+        let st = engine.state.read().await;
+        let selected = st.open_conversation_id.as_deref().unwrap();
+        assert_eq!(selected, "dm:inst-1:stored-nested-2");
+        let chat = st
+            .direct_chats
+            .get(selected)
+            .expect("nested info.stored_session_id chat must survive sync");
+        assert_eq!(chat.session_id, "stored-nested-2");
+        assert_eq!(chat.runtime_session_id.as_deref(), Some("rt-nested-2"));
+        assert_eq!(chat.model.as_deref(), Some("claude-sonnet-4-5"));
+        assert_eq!(chat.provider.as_deref(), Some("anthropic"));
+        assert!(!st.direct_chats.contains_key("dm:inst-1:rt-nested-2"));
+        assert_eq!(
+            st.resolve_direct_id("dm:inst-1:rt-nested-2"),
+            "dm:inst-1:stored-nested-2"
+        );
+    }
+
+    // 3. Staged runtime id promoted during sync keeps selection on the promoted surviving chat.
+    *phase.lock().unwrap() = 2;
+    engine
+        .dispatch(CoreCommand::CreateDirectChat {
+            gateway_id: "gw".into(),
+            profile: Some("default".into()),
+            title: None,
+            model: None,
+            reasoning_effort: None,
+            intent_id: Some("create-staged".into()),
+        })
+        .await
+        .unwrap();
+    {
+        let st = engine.state.read().await;
+        let selected = st.open_conversation_id.as_deref().unwrap();
+        assert_eq!(selected, "dm:inst-1:stored-promoted-3");
+        let chat = st
+            .direct_chats
+            .get(selected)
+            .expect("promoted conversation must survive sync");
+        assert_eq!(chat.session_id, "stored-promoted-3");
+        assert_eq!(chat.runtime_session_id.as_deref(), Some("rt-staged-3"));
+        assert!(!st.direct_chats.contains_key("dm:inst-1:rt-staged-3"));
+        assert_eq!(
+            st.resolve_direct_id("dm:inst-1:rt-staged-3"),
+            "dm:inst-1:stored-promoted-3"
+        );
+    }
+}
+
+#[tokio::test]
+async fn create_direct_chat_does_not_overwrite_user_selection_switched_during_sync() {
+    let dir = tempdir().unwrap();
+    let store =
+        LocalIndexStore::open_at(dir.path().join("index.sqlite3"), MasterKey::generate()).unwrap();
+    let engine = Arc::new(
+        HomiesEngine::new(
+            Arc::new(MemoryKeyStore::new()),
+            store,
+            MasterKey::generate(),
+        )
+        .unwrap(),
+    );
+
+    let sync_entered = Arc::new(tokio::sync::Notify::new());
+    let release_sync = Arc::new(tokio::sync::Notify::new());
+    let pause_live_list = Arc::new(std::sync::atomic::AtomicBool::new(true));
+
+    let entered_gw = Arc::clone(&sync_entered);
+    let release_gw = Arc::clone(&release_sync);
+    let pause_gw = Arc::clone(&pause_live_list);
+
+    let (url, _) = spawn_async_mock_gateway(move |method, params| {
+        let entered = Arc::clone(&entered_gw);
+        let release = Arc::clone(&release_gw);
+        let pause = Arc::clone(&pause_gw);
+        async move {
+            match method.as_str() {
+                "session.create" => Ok(json!({
+                    "session_id": "rt-race",
+                    "stored_session_id": null,
+                    "info": { "stored_session_id": "" }
+                })),
+                "profiles.list" => Ok(json!({"profiles": [{"name": "default", "active": true}]})),
+                "model.options" => Ok(json!({"providers": []})),
+                "subagent.list" => Ok(json!([])),
+                "session.resume" => Ok(json!({
+                    "session_id": "rt-user-selected",
+                    "message_count": 1,
+                    "messages": [{"role": "user", "text": "hello", "row_id": 1}]
+                })),
+                "session.list" => match params["scope"].as_str() {
+                    Some("stored") => Ok(json!({
+                        "sessions": [{"id": "user-selected", "title": "Existing Thread"}]
+                    })),
+                    Some("live") => {
+                        if pause.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                            entered.notify_one();
+                            release.notified().await;
+                        }
+                        Ok(json!([
+                            {
+                                "session_id": "rt-race",
+                                "resolved_id": "stored-race",
+                                "running": false
+                            }
+                        ]))
+                    }
+                    other => panic!("unexpected scope: {other:?}"),
+                },
+                _ => Err((-32601, "unused".to_string())),
+            }
+        }
+    })
+    .await;
+    attach_mock_gateway(&engine, "gw", &url).await;
+    let user_conv = seed_direct_chat(&engine, "gw", "user-selected", Some("rt-user"), None).await;
+    let _initial = seed_direct_chat(&engine, "gw", "initial-open", Some("rt-init"), None).await;
+
+    let engine_create = Arc::clone(&engine);
+    let create_fut = async move {
+        engine_create
+            .dispatch(CoreCommand::CreateDirectChat {
+                gateway_id: "gw".into(),
+                profile: Some("default".into()),
+                title: Some("Background New Chat".into()),
+                model: None,
+                reasoning_effort: None,
+                intent_id: Some("intent-create-race".into()),
+            })
+            .await
+            .unwrap();
+    };
+
+    let engine_switch = Arc::clone(&engine);
+    let user_conv_switch = user_conv.clone();
+    let switch_fut = async move {
+        sync_entered.notified().await;
+        // Before switching, `session.create` focused the staged new chat and began `sync_one_gateway`.
+        assert_eq!(
+            engine_switch
+                .state
+                .read()
+                .await
+                .open_conversation_id
+                .as_deref(),
+            Some("dm:inst-1:rt-race")
+        );
+        engine_switch
+            .dispatch(CoreCommand::OpenConversation {
+                conversation_id: user_conv_switch.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            engine_switch
+                .state
+                .read()
+                .await
+                .open_conversation_id
+                .as_deref(),
+            Some(user_conv_switch.as_str())
+        );
+        release_sync.notify_one();
+    };
+
+    tokio::join!(create_fut, switch_fut);
+
+    let st = engine.state.read().await;
+    assert_eq!(
+        st.open_conversation_id.as_deref(),
+        Some(user_conv.as_str()),
+        "completing create+sync must never overwrite a concurrent user selection"
+    );
+    assert!(st.direct_chats.contains_key(&user_conv));
+    let promoted = st
+        .direct_chats
+        .get("dm:inst-1:stored-race")
+        .expect("new chat must still promote to its durable key");
+    assert_eq!(promoted.session_id, "stored-race");
+    assert_eq!(promoted.runtime_session_id.as_deref(), Some("rt-race"));
+    assert_eq!(promoted.title, "Background New Chat");
+    assert!(!st.direct_chats.contains_key("dm:inst-1:rt-race"));
+    assert_eq!(
+        st.resolve_direct_id("dm:inst-1:rt-race"),
+        "dm:inst-1:stored-race"
+    );
+}
