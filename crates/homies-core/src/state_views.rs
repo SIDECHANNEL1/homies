@@ -1,12 +1,26 @@
 //! Gateway and conversation summary view projection helpers for `AppState`.
 
+use std::collections::BTreeSet;
+
 use homies_hermes::AgentEndpoint;
 
 use crate::dto_views::{
     ConversationKind, GatewayView, UnifiedConversationSummary, WaitingItemView,
 };
+use crate::instance_identity::same_backend;
 use crate::room_aggregator::UnifiedRoomState;
 use crate::state::{AppState, DirectChatRecord, GatewayRuntimeState};
+
+fn direct_participating_gateway_ids(chat: &DirectChatRecord, state: &AppState) -> Vec<String> {
+    let mut ids: BTreeSet<String> = state
+        .gateways
+        .keys()
+        .filter(|id| same_backend(&state.gateways, id, &chat.gateway_id))
+        .cloned()
+        .collect();
+    ids.insert(chat.gateway_id.clone());
+    ids.into_iter().collect()
+}
 
 /// Build a `UnifiedConversationSummary` for one 1:1 direct chat.
 pub(crate) fn build_direct_summary(
@@ -24,6 +38,7 @@ pub(crate) fn build_direct_summary(
         .last_preview
         .clone()
         .or_else(|| chat.messages.last().map(|m| m.text.clone()));
+    let participating_gateway_ids = direct_participating_gateway_ids(chat, state);
 
     UnifiedConversationSummary {
         id: chat.conversation_id.clone(),
@@ -31,7 +46,7 @@ pub(crate) fn build_direct_summary(
         title: chat.title.clone(),
         gateway_id: chat.gateway_id.clone(),
         gateway_labels: vec![gw_label],
-        participating_gateway_ids: vec![chat.gateway_id.clone()],
+        participating_gateway_ids,
         profile: chat.profile.clone(),
         model: chat.model.clone(),
         provider: chat.provider.clone(),

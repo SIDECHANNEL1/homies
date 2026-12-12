@@ -13,6 +13,7 @@ use crate::session_discovery::{
     discover_gateway_sessions_with_status, durable_session_id, DiscoveredSession,
     DiscoveryCompleteness,
 };
+use crate::state::session_visibility::partition_discovered_ids;
 use crate::state::HostedRoomOwner;
 
 impl HomiesEngine {
@@ -118,12 +119,7 @@ impl HomiesEngine {
             discovery_status = DiscoveryCompleteness::Partial;
         }
         let sessions: Vec<SessionListRow> = discovered.iter().map(|d| d.row.clone()).collect();
-        let idle_sids: HashSet<String> = discovered
-            .iter()
-            .filter(|d| !d.row.running)
-            .map(|d| durable_session_id(&d.row))
-            .filter(|id| !id.is_empty())
-            .collect();
+        let (idle_sids, _session_ids) = partition_discovered_ids(&discovered);
         let subagents = ws.subagent_list().await.ok();
 
         let mut hosted_fetch = fetch_hosted_rooms_paged(&ws, active_profiles).await;
@@ -244,15 +240,6 @@ impl HomiesEngine {
                 gw_entry.current_model = opts.model;
                 gw_entry.current_provider = opts.provider;
             }
-            match discovery_status {
-                DiscoveryCompleteness::Complete => {
-                    gw_entry.sessions = sessions;
-                }
-                DiscoveryCompleteness::Partial => {
-                    merge_session_rows(&mut gw_entry.sessions, sessions);
-                }
-                DiscoveryCompleteness::AllFailed => {}
-            }
             apply_hosted_rooms_fetch(gw_entry, hosted_fetch, fetched_room_states);
             if let Some(l) = links {
                 gw_entry.links = l;
@@ -277,7 +264,28 @@ impl HomiesEngine {
                 gw_entry.subagents = subs;
             }
 
-            let migrations = st.ingest_discovered_sessions(gateway_id, discovered, None);
+            let migrations = st.ingest_discovered_sessions_with_mode(
+                gateway_id,
+                discovered,
+                None,
+                include_hidden,
+            );
+            let visible_rows: Vec<SessionListRow> = sessions
+                .into_iter()
+                .filter(|row| st.is_session_row_visible(gateway_id, row))
+                .collect();
+            let late_wide_guard = include_hidden && !st.include_hidden_sessions;
+            if let Some(gw_entry) = st.gateways.get_mut(gateway_id) {
+                if !(late_wide_guard && !gw_entry.sessions.is_empty()) {
+                    match discovery_status {
+                        DiscoveryCompleteness::Complete => gw_entry.sessions = visible_rows,
+                        DiscoveryCompleteness::Partial => {
+                            merge_session_rows(&mut gw_entry.sessions, visible_rows)
+                        }
+                        DiscoveryCompleteness::AllFailed => {}
+                    }
+                }
+            }
             st.recompute_unified_rooms(&fleet);
             let reconcile_cids: Vec<String> = st
                 .direct_chats

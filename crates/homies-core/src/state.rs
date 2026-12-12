@@ -18,6 +18,10 @@ pub(crate) use crate::state_views::{build_direct_summary, build_gateway_view, bu
 use crate::store::ConversationPref;
 use crate::store_intents::OutboundIntent;
 
+#[path = "session_visibility.rs"]
+pub(crate) mod session_visibility;
+use self::session_visibility::SessionVisibility;
+
 #[derive(Debug, Clone)]
 pub struct DirectChatRecord {
     pub conversation_id: String,
@@ -56,6 +60,8 @@ pub struct DirectChatRecord {
     pub transcript_cursor: Option<String>,
     /// True once at least one authoritative history snapshot or page has been applied.
     pub history_loaded: bool,
+    /// Whether this chat has only ever been seen through widened (`include_hidden`) discovery.
+    pub(crate) visibility: SessionVisibility,
 }
 
 impl DirectChatRecord {
@@ -88,6 +94,7 @@ impl DirectChatRecord {
             replay_epoch: None,
             transcript_cursor: None,
             history_loaded: false,
+            visibility: SessionVisibility::Normal,
         }
     }
 
@@ -266,6 +273,9 @@ impl AppState {
         let mut conversations = Vec::new();
 
         for chat in self.direct_chats.values() {
+            if !self.is_direct_chat_visible(chat) {
+                continue;
+            }
             let gw_label = fleet
                 .find(&chat.gateway_id)
                 .map(|e| e.display_name.clone())

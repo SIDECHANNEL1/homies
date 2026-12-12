@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 import type { ThemeMode } from "../ipc/bridge";
 import type {
@@ -40,6 +40,23 @@ function formatChatTime(unixSecs?: number | null): string {
   return `${hh}:${mm}`;
 }
 
+function matchesGatewayFilter(
+  conv: UnifiedConversationSummary,
+  gatewayFilterId: string | null,
+  gateways: GatewayView[],
+): boolean {
+  if (!gatewayFilterId) return true;
+  if (conv.participating_gateway_ids.includes(gatewayFilterId)) return true;
+  if (conv.kind !== "direct") return false;
+  const inst = gateways.find((g) => g.gateway_id === gatewayFilterId)?.instance_id?.trim();
+  if (!inst) return false;
+  return gateways.some(
+    (g) =>
+      g.instance_id?.trim() === inst &&
+      (g.gateway_id === conv.gateway_id || conv.participating_gateway_ids.includes(g.gateway_id)),
+  );
+}
+
 export function ConversationSidebar({
   conversations,
   gateways,
@@ -57,13 +74,49 @@ export function ConversationSidebar({
 }: ConversationSidebarProps) {
   const [query, setQuery] = useState("");
   const [showHidden, setShowHidden] = useState(false);
+  const [hiddenError, setHiddenError] = useState<string | null>(null);
+  const hiddenRef = useRef({ seq: 0, desired: false, settledSeq: 0, ok: false });
   const [menuConvId, setMenuConvId] = useState<string | null>(null);
   const [renamingConvId, setRenamingConvId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const needle = query.trim().toLowerCase();
   const displayGateways = dedupeGateways(gateways);
-  const displayGatewayLabel = (gatewayId: string, fallback: string) =>
-    displayGateways.find((gw) => gw.gateway_id === gatewayId)?.display_name ?? fallback;
+  const displayGatewayLabel = (conv: UnifiedConversationSummary, fallback: string) =>
+    displayGateways.find(
+      (gw) =>
+        gw.gateway_id === conv.gateway_id ||
+        conv.participating_gateway_ids.includes(gw.gateway_id),
+    )?.display_name ?? fallback;
+
+  const setHiddenVisibility = (next: boolean) => {
+    const st = hiddenRef.current;
+    if (next === st.desired) return;
+    const seq = ++st.seq;
+    st.desired = next;
+    setHiddenError(null);
+    setShowHidden(next);
+    let call: Promise<void>;
+    try {
+      call = onDispatch({ command: "set_include_hidden_sessions", include_hidden: next });
+    } catch (err) {
+      call = Promise.reject(err);
+    }
+    void Promise.resolve(call).then(
+      () => {
+        if (seq > st.settledSeq) {
+          st.settledSeq = seq;
+          st.ok = next;
+        }
+      },
+      (err: unknown) => {
+        if (st.seq !== seq) return;
+        st.settledSeq = seq;
+        st.desired = st.ok;
+        setShowHidden(st.ok);
+        setHiddenError(err instanceof Error ? err.message : String(err));
+      },
+    );
+  };
 
   useEffect(() => {
     if (!menuConvId) return;
@@ -84,11 +137,11 @@ export function ConversationSidebar({
     if (scopeFilter === "direct" && c.kind !== "direct") return false;
     if (scopeFilter === "groups" && c.kind !== "group") return false;
     if (scopeFilter === "needs" && c.waiting_count === 0) return false;
-    if (gatewayFilterId && !c.participating_gateway_ids.includes(gatewayFilterId)) return false;
+    if (!matchesGatewayFilter(c, gatewayFilterId, gateways)) return false;
     if (!needle) return true;
     const labelText =
       c.kind === "direct"
-        ? displayGatewayLabel(c.gateway_id, c.gateway_labels.join(" · "))
+        ? displayGatewayLabel(c, c.gateway_labels.join(" · "))
         : c.gateway_labels.join(" · ");
     return (
       c.title.toLowerCase().includes(needle) ||
@@ -98,7 +151,8 @@ export function ConversationSidebar({
   });
 
   const activeFilterGw = gatewayFilterId
-    ? displayGateways.find((g) => g.gateway_id === gatewayFilterId)
+    ? (displayGateways.find((g) => g.gateway_id === gatewayFilterId) ??
+      gateways.find((g) => g.gateway_id === gatewayFilterId))
     : null;
 
   const { chromeRef, chromeHeight } = useChromeHeight<HTMLDivElement>();
@@ -157,7 +211,7 @@ export function ConversationSidebar({
               title={showHidden ? "Hide archived conversations" : "Show hidden & archived"}
               aria-label={showHidden ? "Hide archived conversations" : "Show hidden conversations"}
               aria-pressed={showHidden}
-              onClick={() => setShowHidden((v) => !v)}
+              onClick={() => setHiddenVisibility(!showHidden)}
             >
               <IconArchive size={15} />
             </button>
@@ -170,10 +224,16 @@ export function ConversationSidebar({
             <button
               type="button"
               className="btn-subtle-action"
-              onClick={() => setShowHidden(false)}
+              onClick={() => setHiddenVisibility(false)}
             >
               Hide
             </button>
+          </div>
+        )}
+
+        {hiddenError && (
+          <div className="timeline-subbar" role="alert">
+            <span className="meta-text">{hiddenError}</span>
           </div>
         )}
 
@@ -202,7 +262,7 @@ export function ConversationSidebar({
           const metaLabel =
             conv.kind === "group"
               ? `${conv.gateway_labels.join(" · ")} · ${conv.member_count} bots`
-              : displayGatewayLabel(conv.gateway_id, conv.gateway_labels.join(" · "));
+              : displayGatewayLabel(conv, conv.gateway_labels.join(" · "));
           const showWorking = conv.working && !conv.draft_text;
 
           return (
