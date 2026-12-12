@@ -144,16 +144,14 @@ impl HomiesEngine {
         let model = intent.payload.model.clone();
         let reasoning_effort = intent.payload.reasoning_effort.clone();
 
+        let initial_open = self.state.read().await.open_conversation_id.clone();
         // Create through the canonical alias so the new chat's events arrive on its I/O alias.
         let io_gateway = self.canonical_gateway_id(&gateway_id).await;
         let ws = match self.clone_ws(&io_gateway).await {
             Ok(ws) => ws,
             Err(err) => {
-                intent.payload.status = OutboundIntentStatus::FailedPreAdmission;
-                intent.payload.failure_reason = Some(err.to_string());
-                intent.payload.failure_retryable = Some(true);
-                intent.updated_at = now_secs();
-                self.persist_intent(intent).await?;
+                self.fail_create_intent(intent, err.to_string(), true)
+                    .await?;
                 return Err(err);
             }
         };
@@ -194,55 +192,116 @@ impl HomiesEngine {
             self.persist_intent(intent).await?;
             return Err(CoreError::InvalidCommand(msg));
         };
-        let stored_sid = res
-            .get("stored_session_id")
-            .or_else(|| res.get("session_key"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&runtime_sid)
-            .to_string();
-        let chat_title = title.unwrap_or_default();
-        let conv_id = {
+        let info = res.get("info");
+        let info_str = |key: &str| info.and_then(|i| non_empty_str(i, key)).map(str::to_string);
+        let stored_sid = non_empty_str(&res, "stored_session_id")
+            .or_else(|| non_empty_str(&res, "session_key"))
+            .map(str::to_string)
+            .or_else(|| info_str("stored_session_id"))
+            .or_else(|| info_str("session_key"))
+            .unwrap_or_else(|| runtime_sid.clone());
+        let chat_title = title.or_else(|| info_str("title")).unwrap_or_default();
+        let chat_profile = profile.or_else(|| info_str("profile_name"));
+        let chat_model = model.or_else(|| info_str("model"));
+        let chat_provider = info_str("provider");
+        let chat_effort = reasoning_effort.or_else(|| info_str("reasoning_effort"));
+
+        let (conv_id, pre_migrations) = {
             let mut st = self.state.write().await;
+            let switched = match (&initial_open, &st.open_conversation_id) {
+                (None, None) => false,
+                (Some(before), Some(cur)) => {
+                    st.resolve_direct_id(before) != st.resolve_direct_id(cur)
+                }
+                _ => true,
+            };
             let conv_id = direct_conversation_key(&st.gateways, &io_gateway, &stored_sid);
-            if runtime_sid != stored_sid {
+            let mut pre_migrations = Vec::new();
+            if stored_sid != runtime_sid {
+                let staged = direct_conversation_key(&st.gateways, &io_gateway, &runtime_sid);
+                pre_migrations.extend(st.adopt_direct_chat(&staged, &conv_id));
                 let staged_gw = format!("dm:{io_gateway}:{runtime_sid}");
-                let staged_canon = direct_conversation_key(&st.gateways, &io_gateway, &runtime_sid);
-                st.direct_aliases.insert(staged_gw, conv_id.clone());
-                st.direct_aliases.insert(staged_canon, conv_id.clone());
+                pre_migrations.extend(st.adopt_direct_chat(&staged_gw, &conv_id));
             }
             let chat = st.direct_chats.entry(conv_id.clone()).or_insert_with(|| {
                 DirectChatRecord::new(&conv_id, &io_gateway, &stored_sid, &chat_title)
             });
-            chat.runtime_session_id = Some(runtime_sid);
+            chat.session_id = stored_sid.clone();
+            chat.runtime_session_id = Some(runtime_sid.clone());
             chat.needs_resubscribe = false;
             if chat.title.is_empty() && !chat_title.is_empty() {
                 chat.title = chat_title;
             }
-            if profile.is_some() {
-                chat.profile = profile;
+            chat.profile = chat_profile.or_else(|| chat.profile.take());
+            chat.model = chat_model.or_else(|| chat.model.take());
+            chat.provider = chat_provider.or_else(|| chat.provider.take());
+            chat.reasoning_effort = chat_effort.or_else(|| chat.reasoning_effort.take());
+            chat.updated_at = chat.updated_at.max(now_secs());
+            if !switched {
+                st.open_conversation_id = Some(conv_id.clone());
             }
-            if model.is_some() {
-                chat.model = model;
-            }
-            if reasoning_effort.is_some() {
-                chat.reasoning_effort = reasoning_effort;
-            }
-            chat.updated_at = now_secs();
-            st.open_conversation_id = Some(conv_id.clone());
-            conv_id
+            (conv_id, pre_migrations)
         };
+        self.persist_key_migrations(&pre_migrations).await?;
         intent.conversation_id = conv_id.clone();
         intent.payload.status = OutboundIntentStatus::Completed;
         intent.payload.failure_reason = None;
         intent.payload.failure_retryable = None;
         intent.updated_at = now_secs();
         self.persist_intent(intent).await?;
+        self.emit_state().await;
 
         let _ = self.sync_one_gateway(&io_gateway).await;
-        self.state.write().await.open_conversation_id = Some(conv_id);
+        let (final_conv_id, post_migration) = {
+            let mut st = self.state.write().await;
+            let mut resolved = st.resolve_direct_id(&conv_id);
+            let mut post_migration = None;
+            let target_sid = st.direct_chats.get_mut(&resolved).map(|chat| {
+                if stored_sid != runtime_sid && chat.session_id == runtime_sid {
+                    chat.session_id = stored_sid.clone();
+                    chat.runtime_session_id = Some(runtime_sid);
+                }
+                chat.session_id.clone()
+            });
+            if let Some(sid) = target_sid {
+                let expected = direct_conversation_key(&st.gateways, &io_gateway, &sid);
+                if expected != resolved {
+                    post_migration = st.adopt_direct_chat(&resolved, &expected);
+                    st.direct_aliases.remove(&expected);
+                    resolved = expected;
+                }
+            }
+            if st
+                .open_conversation_id
+                .as_deref()
+                .is_some_and(|open| st.resolve_direct_id(open) == resolved)
+            {
+                st.open_conversation_id = Some(resolved.clone());
+            }
+            (resolved, post_migration)
+        };
+        if let Some(migration) = post_migration {
+            self.persist_key_migrations(&[migration]).await?;
+        }
+        if final_conv_id != intent.conversation_id {
+            intent.conversation_id = final_conv_id;
+            intent.updated_at = now_secs();
+            self.persist_intent(intent).await?;
+        }
         Ok(())
+    }
+
+    async fn fail_create_intent(
+        &self,
+        intent: &mut OutboundIntent,
+        reason: String,
+        retryable: bool,
+    ) -> CoreResult<()> {
+        intent.payload.status = OutboundIntentStatus::FailedPreAdmission;
+        intent.payload.failure_reason = Some(reason);
+        intent.payload.failure_retryable = Some(retryable);
+        intent.updated_at = now_secs();
+        self.persist_intent(intent).await
     }
 
     pub(crate) async fn send_message(&self, input: SendMessageInput<'_>) -> CoreResult<()> {
@@ -385,6 +444,13 @@ impl HomiesEngine {
             .await?;
         Ok(())
     }
+}
+
+fn non_empty_str<'a>(val: &'a Value, key: &str) -> Option<&'a str> {
+    val.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 pub(crate) fn now_secs() -> i64 {
