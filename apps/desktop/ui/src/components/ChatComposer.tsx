@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { useComposerSubmit } from "../hooks/useComposerSubmit";
 import { useComposerAttachments } from "../state/useComposerAttachments";
 import { useImeGuard } from "../state/useImeGuard";
@@ -112,7 +112,7 @@ export function ChatComposer({
     },
   });
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (prevConvId.current !== (conversation?.id ?? null)) {
       prevConvId.current = conversation?.id ?? null;
       setText(conversation?.draft_text ?? "");
@@ -123,17 +123,19 @@ export function ChatComposer({
       setPopoverDismissed(false);
       clearAttachments();
       if (conversation && !overlayActive) {
-        textareaRef.current?.focus();
+        textareaRef.current?.focus({ preventScroll: true });
       }
     }
-  }, [conversation, overlayActive]);
+  }, [conversation, overlayActive, clearAttachments]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
-  }, [text]);
+    if (el.scrollHeight > 0) {
+      el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+    }
+  }, [text, conversation?.id]);
 
   const mentionMatch =
     conversation?.kind === "group" ? text.match(/(?:^|\s)@([A-Za-z0-9._-]*)$/) : null;

@@ -4,6 +4,8 @@
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  scroll-padding-top: calc(var(--timeline-chrome-height, 52px) + var(--rhythm-3));
+  scroll-padding-bottom: calc(var(--timeline-composer-height, 84px) + var(--rhythm-3));
   -webkit-mask-image: linear-gradient(
     to bottom,
     #000 0,
@@ -23,9 +25,11 @@
   width: 100%;
   max-width: none;
   margin: 0;
-  /* Top inset reserves the floating chrome's measured height; 20px clears hover tools. */
+  /* WebKit must apply both insets before the scroll anchor is measured,
+     even when reduced motion gives every element a short transition. */
+  transition-property: none;
   padding: calc(var(--timeline-chrome-height, 52px) + var(--rhythm-5))
-    var(--chat-gutter-x) var(--rhythm-6);
+    var(--chat-gutter-x) calc(var(--timeline-composer-height, 84px) + var(--rhythm-4));
   display: flex;
   flex-direction: column;
   gap: var(--chat-turn-gap);
@@ -437,7 +441,7 @@
   :root { --chat-gutter-x: var(--rhythm-3); }
   .timeline-messages-inner {
     padding: calc(var(--timeline-chrome-height, 52px) + var(--rhythm-2)) var(--chat-gutter-x)
-      var(--rhythm-5);
+      calc(var(--timeline-composer-height, 84px) + var(--rhythm-3));
   }
   .msg-group { max-width: 92%; }
 }
