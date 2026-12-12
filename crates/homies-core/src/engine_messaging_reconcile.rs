@@ -32,6 +32,14 @@ impl HomiesEngine {
                 if !intent.payload.status.is_open() {
                     return Ok(());
                 }
+                if !conversation_id.trim().is_empty()
+                    && !intent.conversation_id.is_empty()
+                    && conversation_id.trim() != intent.conversation_id
+                {
+                    return Err(CoreError::InvalidCommand(
+                        "intent_id is bound to a different group conversation".into(),
+                    ));
+                }
                 let conv = if intent.conversation_id.is_empty() {
                     conversation_id.to_string()
                 } else {
@@ -46,11 +54,20 @@ impl HomiesEngine {
                 .await
             }
             OutboundIntentKind::SessionCreate => {
-                if !intent.payload.status.is_open() {
+                if intent.payload.status == OutboundIntentStatus::Completed {
                     return Ok(());
                 }
+                if intent.payload.status != OutboundIntentStatus::FailedPreAdmission
+                    || intent.payload.failure_retryable != Some(true)
+                    || intent.payload.wire_id.trim().is_empty()
+                {
+                    return Err(CoreError::InvalidCommand(
+                        intent.payload.failure_reason.unwrap_or_else(|| {
+                            "session.create outcome is uncertain or not retryable".into()
+                        }),
+                    ));
+                }
                 intent.payload.status = OutboundIntentStatus::Submitting;
-                intent.payload.failure_reason = None;
                 intent.updated_at = now_secs();
                 self.persist_intent(&intent).await?;
                 self.execute_create_direct_chat(&mut intent).await
@@ -70,16 +87,39 @@ impl HomiesEngine {
         }
     }
 
-    async fn retry_direct_intent(
+    pub(crate) async fn retry_direct_intent(
         &self,
         conversation_id: &str,
         mut intent: OutboundIntent,
     ) -> CoreResult<()> {
+        if !conversation_id.trim().is_empty() && !intent.conversation_id.is_empty() {
+            let st = self.state.read().await;
+            if st.resolve_direct_id(conversation_id.trim())
+                != st.resolve_direct_id(&intent.conversation_id)
+            {
+                return Err(CoreError::InvalidCommand(
+                    "intent_id is bound to a different conversation".into(),
+                ));
+            }
+        }
         if intent.payload.status == OutboundIntentStatus::FailedPartial
             || intent.payload.partial_side_effects
         {
             return Err(CoreError::InvalidCommand(
                 "turn produced partial side effects; start a new prompt to retry".into(),
+            ));
+        }
+        if intent.payload.failure_retryable == Some(false) {
+            return Err(CoreError::InvalidCommand(
+                intent
+                    .payload
+                    .failure_reason
+                    .unwrap_or_else(|| "submission cannot be safely retried".into()),
+            ));
+        }
+        if intent.payload.wire_id.trim().is_empty() {
+            return Err(CoreError::InvalidCommand(
+                "submission cannot be retried without a stable idempotency key".into(),
             ));
         }
         let target = match self.direct_target(&intent.conversation_id).await {
@@ -88,15 +128,39 @@ impl HomiesEngine {
         };
         if let Some(adm_id) = intent.payload.admission_id.clone() {
             let ws = self.clone_ws(&target.gateway_id).await?;
-            match ws.prompt_receipt(&adm_id, true).await {
-                Ok(receipt) => {
+            let receipt = ws.prompt_receipt(&adm_id, true).await?;
+            return self
+                .decide_after_receipt(&target, &mut intent, &adm_id, receipt)
+                .await;
+        }
+        if intent.payload.status == OutboundIntentStatus::Submitting {
+            let ws = self.clone_ws(&target.gateway_id).await?;
+            if ws.is_session_authority() {
+                let wire_id = intent.payload.wire_id.clone();
+                let verified = ws
+                    .prompt_receipt(&wire_id, true)
+                    .await
+                    .ok()
+                    .filter(|r| !matches!(r.outcome, PromptOutcome::Other(_)));
+                if let Some(receipt) = verified {
                     return self
-                        .decide_after_receipt(&target, &mut intent, &adm_id, receipt)
+                        .decide_after_receipt(&target, &mut intent, &wire_id, receipt)
                         .await;
                 }
-                Err(err) if is_not_found_rpc_error(&err) => {}
-                Err(err) => return Err(CoreError::Hermes(err)),
             }
+            return Err(CoreError::InvalidCommand(
+                intent.payload.failure_reason.unwrap_or_else(|| {
+                    "prompt outcome is uncertain; start a new prompt to retry".into()
+                }),
+            ));
+        }
+        if intent.payload.failure_retryable != Some(true) {
+            return Err(CoreError::InvalidCommand(
+                intent
+                    .payload
+                    .failure_reason
+                    .unwrap_or_else(|| "submission is not verified safe to retry".into()),
+            ));
         }
 
         self.resubmit_same_intent(&target, &mut intent).await
@@ -215,12 +279,8 @@ impl HomiesEngine {
                     self.resubmit_same_intent(&updated_target, intent).await
                 }
             }
-            PromptOutcome::Other(ref s) if s.eq_ignore_ascii_case("not_found") => {
-                let updated_target = self.direct_target(&intent.conversation_id).await?;
-                self.resubmit_same_intent(&updated_target, intent).await
-            }
             PromptOutcome::Other(_) => Err(CoreError::InvalidCommand(
-                "prompt receipt returned unrecognized outcome".into(),
+                "prompt receipt returned unrecognized outcome; refusing uncertain replay".into(),
             )),
         }
     }
@@ -364,19 +424,13 @@ impl HomiesEngine {
     }
 }
 
-fn is_not_found_rpc_error(err: &HermesError) -> bool {
+fn is_idempotent_cancel_error(err: &HermesError) -> bool {
     matches!(err, HermesError::RpcError { message, .. } if {
         let lower = message.to_ascii_lowercase();
         lower.contains("not_found")
             || lower.contains("not found")
             || lower.contains("unknown admission")
+            || lower.contains("already_cancelled")
+            || lower.contains("already_canceled")
     })
-}
-
-fn is_idempotent_cancel_error(err: &HermesError) -> bool {
-    is_not_found_rpc_error(err)
-        || matches!(err, HermesError::RpcError { message, .. } if {
-            let lower = message.to_ascii_lowercase();
-            lower.contains("already_cancelled") || lower.contains("already_canceled")
-        })
 }

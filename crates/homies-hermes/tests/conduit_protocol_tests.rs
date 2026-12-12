@@ -501,9 +501,33 @@ async fn legacy_gateway_mode_omits_canonical_fields_and_parses_id_rows() {
                                     p.get("scope").is_none(),
                                     "legacy session.list forbids scope"
                                 );
+                                assert!(
+                                    p.get("offset").is_none(),
+                                    "legacy session.list forbids offset"
+                                );
                                 RpcResponse::ok(
                                     req.id,
                                     json!({"sessions": [{"id": "s-legacy", "title": "Legacy Chat", "preview": "hi"}]}),
+                                )
+                            }
+                            "session.active_list" => {
+                                assert!(
+                                    p.get("scope").is_none(),
+                                    "legacy session.active_list forbids scope"
+                                );
+                                assert!(
+                                    p.get("limit").is_none(),
+                                    "legacy session.active_list forbids limit"
+                                );
+                                RpcResponse::ok(
+                                    req.id,
+                                    json!({"sessions": [{
+                                        "id": "rt-legacy",
+                                        "session_key": "s-legacy",
+                                        "status": "working",
+                                        "title": "Legacy Chat",
+                                        "preview": "hi"
+                                    }]}),
                                 )
                             }
                             "prompt.submit" => {
@@ -542,10 +566,17 @@ async fn legacy_gateway_mode_omits_canonical_fields_and_parses_id_rows() {
         .unwrap();
     assert!(!conn.is_session_authority());
 
-    let sessions = conn.sessions_list("live", 50, false, None).await.unwrap();
-    assert_eq!(sessions.len(), 1);
-    assert_eq!(sessions[0].effective_id(), "s-legacy");
-    assert_eq!(sessions[0].preview.as_deref(), Some("hi"));
+    let stored = conn.sessions_list("stored", 50, false, None).await.unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].effective_id(), "s-legacy");
+    assert_eq!(stored[0].preview.as_deref(), Some("hi"));
+
+    let live = conn.sessions_list("live", 50, false, None).await.unwrap();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].effective_id(), "rt-legacy");
+    assert_eq!(live[0].resolved_id.as_deref(), Some("s-legacy"));
+    assert!(live[0].running);
+    assert_eq!(live[0].preview.as_deref(), Some("hi"));
 
     let sub = conn
         .prompt_submit(&PromptSubmitRequest {

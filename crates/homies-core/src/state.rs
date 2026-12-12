@@ -54,6 +54,8 @@ pub struct DirectChatRecord {
     pub replay_epoch: Option<String>,
     /// Cursor returned by `session.transcript` for paging older rows when HTTP history is unavailable.
     pub transcript_cursor: Option<String>,
+    /// True once at least one authoritative history snapshot or page has been applied.
+    pub history_loaded: bool,
 }
 
 impl DirectChatRecord {
@@ -85,6 +87,7 @@ impl DirectChatRecord {
             last_event_seq: 0,
             replay_epoch: None,
             transcript_cursor: None,
+            history_loaded: false,
         }
     }
 
@@ -96,6 +99,15 @@ impl DirectChatRecord {
         }
         self.running
     }
+}
+
+/// Profile ownership recorded for a hosted `groups.*` room on a gateway.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostedRoomOwner {
+    /// Unambiguous owning profile (`None` on single-profile gateways queried without a profile key).
+    Profile(Option<String>),
+    /// Two different profiles on the same gateway reported the same `room_id`.
+    Ambiguous,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -130,6 +142,7 @@ pub struct GatewayRuntimeState {
     pub links: Vec<ConduitLink>,
     pub sessions: Vec<SessionListRow>,
     pub hosted_rooms: Vec<Room>,
+    pub hosted_room_owners: HashMap<String, HostedRoomOwner>,
     pub room_states: HashMap<String, GroupsStateResult>,
     pub drafts: Vec<RoomDraft>,
     pub copies: Vec<RoomCopy>,

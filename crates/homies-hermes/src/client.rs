@@ -18,12 +18,14 @@ use crate::auth::{GatewayHttpClient, WsAuth};
 use crate::error::{HermesError, Result};
 use crate::io_loop::{
     run_io_loop, wait_for_gateway_ready, IoLoopContext, OutboundCommand, PendingMap,
+    RpcOutcomeError,
 };
 use crate::protocol::{
     ClientCapabilities, GatewayEvent, GatewayReadyPayload, RpcId, RpcNotification, RpcRequest,
     GATEWAY_SUBPROTOCOL, GATEWAY_TICKET_SUBPROTOCOL_PREFIX,
 };
 use crate::registry::AgentEndpoint;
+use crate::rpc_compat::SessionDialect;
 use crate::runtime_rpc::RuntimeDescription;
 use crate::ticket::{build_http_client, ensure_rustls_provider, mint_gateway_ticket};
 
@@ -256,6 +258,7 @@ impl GatewayClient {
                 request_timeout: self.config.request_timeout,
                 connected,
                 runtime_description: std::sync::RwLock::new(None),
+                learned_dialect: std::sync::RwLock::new(None),
             }),
         })
     }
@@ -278,6 +281,7 @@ struct ConnectionInner {
     request_timeout: Duration,
     connected: Arc<AtomicBool>,
     runtime_description: std::sync::RwLock<Option<RuntimeDescription>>,
+    learned_dialect: std::sync::RwLock<Option<SessionDialect>>,
 }
 
 impl GatewayConnection {
@@ -307,6 +311,41 @@ impl GatewayConnection {
             .expect("runtime_description write lock") = Some(desc);
     }
 
+    pub(crate) fn learned_dialect(&self) -> Option<SessionDialect> {
+        *self
+            .inner
+            .learned_dialect
+            .read()
+            .expect("learned_dialect read lock")
+    }
+
+    pub(crate) fn set_learned_dialect(&self, dialect: SessionDialect) {
+        *self
+            .inner
+            .learned_dialect
+            .write()
+            .expect("learned_dialect write lock") = Some(dialect);
+    }
+
+    /// Resolve this connection's session validator dialect: learned wire validation first,
+    /// then explicit `runtime.describe` capability, then initial `gateway.ready` hint.
+    pub(crate) fn effective_dialect(&self) -> SessionDialect {
+        if let Some(learned) = self.learned_dialect() {
+            return learned;
+        }
+        if let Some(explicit) = self
+            .runtime_description()
+            .and_then(|rt| rt.explicit_session_dialect())
+        {
+            return explicit;
+        }
+        if self.inner.ready.session_authority {
+            SessionDialect::Canonical
+        } else {
+            SessionDialect::Standalone
+        }
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<GatewayEvent> {
         self.inner.events_tx.subscribe()
     }
@@ -316,30 +355,39 @@ impl GatewayConnection {
     }
 
     pub async fn call_rpc(&self, method: &str, params: Option<Value>) -> Result<Value> {
+        self.call_rpc_detailed(method, params)
+            .await
+            .map_err(RpcOutcomeError::into_hermes_error)
+    }
+
+    pub(crate) async fn call_rpc_detailed(
+        &self,
+        method: &str,
+        params: Option<Value>,
+    ) -> std::result::Result<Value, RpcOutcomeError> {
         if !self.is_connected() {
-            return Err(HermesError::Disconnected);
+            return Err(RpcOutcomeError::Transport(HermesError::Disconnected));
         }
         let id = RpcId::from(self.inner.next_req_id.fetch_add(1, Ordering::Relaxed));
         let key = id.to_key();
-        let line = RpcRequest::new(id, method, params).to_ndjson_line()?;
+        let line = RpcRequest::new(id, method, params)
+            .to_ndjson_line()
+            .map_err(RpcOutcomeError::Transport)?;
 
         let (resp_tx, resp_rx) = oneshot::channel();
-        {
-            let mut guard = self.inner.pending.lock().await;
-            guard.insert(key.clone(), resp_tx);
-        }
+        self.inner.pending.lock().await.insert(key.clone(), resp_tx);
 
         if let Err(err) = self.send_raw_text(line).await {
             self.inner.pending.lock().await.remove(&key);
-            return Err(err);
+            return Err(RpcOutcomeError::Transport(err));
         }
 
         match timeout(self.inner.request_timeout, resp_rx).await {
             Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(HermesError::Closed),
+            Ok(Err(_)) => Err(RpcOutcomeError::Transport(HermesError::Closed)),
             Err(_) => {
                 self.inner.pending.lock().await.remove(&key);
-                Err(HermesError::Timeout)
+                Err(RpcOutcomeError::Transport(HermesError::Timeout))
             }
         }
     }

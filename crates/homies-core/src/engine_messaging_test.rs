@@ -237,6 +237,17 @@ async fn pre_admission_failure_retry_reuses_submission_id_and_adopts_durable_ses
                 }))
             }
         }
+        "prompt.receipt" => Ok(json!({
+            "admission_id": "adm-pre-0",
+            "submission_id": "intent-pre",
+            "status": "failed",
+            "result": {
+                "outcome": "failed",
+                "failure_reason": "transient failure",
+                "failure_retryable": true,
+                "partial_side_effects": false
+            }
+        })),
         other => panic!("unexpected rpc {other}"),
     })
     .await;
@@ -259,10 +270,7 @@ async fn pre_admission_failure_retry_reuses_submission_id_and_adopts_durable_ses
             Some("intent-pre")
         );
         let intent = &st.open_intents["intent-pre"];
-        assert_eq!(
-            intent.payload.status,
-            OutboundIntentStatus::FailedPreAdmission
-        );
+        assert_eq!(intent.payload.status, OutboundIntentStatus::Submitting);
         assert_eq!(intent.payload.wire_id, "intent-pre");
     }
 
@@ -318,6 +326,17 @@ async fn restart_hydrates_open_intents_and_reuses_submission_id_on_retry() {
             HomiesEngine::new(Arc::new(MemoryKeyStore::new()), store1, key.clone()).unwrap(),
         );
         attach_mock_gateway(&engine1, "gw", &url1).await;
+        // Genuine pre-send disconnected setup: close the active socket before sending.
+        engine1
+            .connections
+            .lock()
+            .await
+            .get("gw")
+            .unwrap()
+            .ws
+            .close()
+            .await
+            .unwrap();
         conv_id = seed_direct_chat(&engine1, "gw", "s-1", Some("rt-1"), None).await;
         assert!(engine1
             .dispatch(send_cmd(&conv_id, "survive restart", "intent-restart"))

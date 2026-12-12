@@ -111,8 +111,9 @@ impl HomiesEngine {
             let _ = http.answer_room_approval(run_id, req_id, choice).await?;
             return Ok(());
         }
-        let ws = self.clone_ws(&item.gateway_id).await?;
         let rid = item.room_id.as_deref().unwrap_or_default();
+        let profile = self.hosted_room_profile(&item.gateway_id, rid).await?;
+        let ws = self.clone_ws(&item.gateway_id).await?;
         let mid = item.metadata["member_id"]
             .as_str()
             .unwrap_or(&item.agent_label);
@@ -120,7 +121,7 @@ impl HomiesEngine {
         let gen = item.metadata["execution_generation"].as_i64().unwrap_or(0);
         let req_id = item.metadata["request_id"].as_str().unwrap_or_default();
         let _ = ws
-            .groups_approve(rid, mid, tid, gen, choice, req_id, None)
+            .groups_approve(rid, mid, tid, gen, choice, req_id, profile.as_deref())
             .await?;
         Ok(())
     }
@@ -130,17 +131,22 @@ impl HomiesEngine {
         item: &WaitingItemView,
         retry: bool,
     ) -> CoreResult<()> {
-        let ws = self.clone_ws(&item.gateway_id).await?;
         let rid = item.room_id.as_deref().unwrap_or_default();
+        let profile = self.hosted_room_profile(&item.gateway_id, rid).await?;
+        let ws = self.clone_ws(&item.gateway_id).await?;
         let mid = item.metadata["member_id"]
             .as_str()
             .unwrap_or(&item.agent_label);
         let tid = item.metadata["task_id"].as_str().unwrap_or_default();
         let gen = item.metadata["execution_generation"].as_i64().unwrap_or(0);
         if retry {
-            let _ = ws.groups_retry(rid, mid, tid, gen, None).await?;
+            let _ = ws
+                .groups_retry(rid, mid, tid, gen, profile.as_deref())
+                .await?;
         } else {
-            let _ = ws.groups_discard(rid, mid, tid, gen, None).await?;
+            let _ = ws
+                .groups_discard(rid, mid, tid, gen, profile.as_deref())
+                .await?;
         }
         Ok(())
     }

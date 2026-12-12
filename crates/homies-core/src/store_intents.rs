@@ -282,6 +282,45 @@ fn intent_aad(intent_id: &str, kind: &str, conversation_id: &str) -> Vec<u8> {
     format!("homies:index:v1:outbound_intents:{intent_id}:{kind}:{conversation_id}").into_bytes()
 }
 
+pub(crate) fn validate_session_create_binding(
+    record: &OutboundIntent,
+    gateway_id: &str,
+    profile: &Option<String>,
+    title: &str,
+    model: &Option<String>,
+    reasoning_effort: &Option<String>,
+) -> CoreResult<()> {
+    if record.kind != OutboundIntentKind::SessionCreate
+        || record.payload.gateway_id.as_deref() != Some(gateway_id)
+        || &record.payload.profile != profile
+        || record.payload.text != title
+        || &record.payload.model != model
+        || &record.payload.reasoning_effort != reasoning_effort
+    {
+        return Err(CoreError::InvalidCommand(
+            "intent_id is already bound to different session.create parameters".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn classify_mutation_rpc_failure(
+    err: &homies_hermes::HermesError,
+) -> (OutboundIntentStatus, bool) {
+    match err {
+        homies_hermes::HermesError::Disconnected => {
+            (OutboundIntentStatus::FailedPreAdmission, true)
+        }
+        homies_hermes::HermesError::Timeout
+        | homies_hermes::HermesError::Closed
+        | homies_hermes::HermesError::WebSocket(_)
+        | homies_hermes::HermesError::RpcError { code: -32000, .. } => {
+            (OutboundIntentStatus::Submitting, false)
+        }
+        _ => (OutboundIntentStatus::FailedPreAdmission, false),
+    }
+}
+
 #[cfg(test)]
 #[path = "store_intents_test.rs"]
 mod tests;

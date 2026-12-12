@@ -82,6 +82,26 @@ impl RuntimeDescription {
                 .collect(),
         )
     }
+
+    /// Infer the explicit session dialect advertised by `runtime.describe`, when non-empty.
+    pub(crate) fn explicit_session_dialect(&self) -> Option<crate::rpc_compat::SessionDialect> {
+        if let Some(params) = self.session_create_parameters() {
+            if params.contains(&"request_id") || params.contains(&"reasoning") {
+                return Some(crate::rpc_compat::SessionDialect::Canonical);
+            }
+            if params.contains(&"idempotency_key") || params.contains(&"reasoning_effort") {
+                return Some(crate::rpc_compat::SessionDialect::Standalone);
+            }
+        }
+        if self.has_capability("session_authority_v1")
+            || self.session_create_parameters().is_some()
+            || self.instance().is_some()
+            || self.authority_epoch > 0
+        {
+            return Some(crate::rpc_compat::SessionDialect::Canonical);
+        }
+        None
+    }
 }
 
 /// Treat an explicit JSON `null` like a missing field.

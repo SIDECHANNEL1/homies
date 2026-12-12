@@ -4,12 +4,16 @@ use serde_json::{json, Map, Value};
 
 use crate::client::GatewayConnection;
 use crate::error::{HermesError, Result};
-use crate::protocol::{
-    ProfileInfo, ServerPromptResponse, SubagentInfo, TranscriptPage, MAX_TRANSCRIPT_PAGE_BYTES,
+use crate::io_loop::RpcOutcomeError;
+use crate::protocol::{ProfileInfo, TranscriptPage, MAX_TRANSCRIPT_PAGE_BYTES};
+use crate::rpc_compat::{
+    build_standalone_session_create_params, classify_pre_handler_mismatch,
+    classify_pre_handler_mismatch_for_sent, retry_plan_for_session_create_mismatch, SessionDialect,
 };
 use crate::runtime_rpc::RuntimeDescription;
+pub use crate::session_list_rpc::CANONICAL_SESSION_LIST_MAX_LIMIT;
 pub use crate::session_types::{
-    GatewayModelOptions, GatewayModelProvider, ModelCapability, SessionListRow,
+    ActiveSessionRow, GatewayModelOptions, GatewayModelProvider, ModelCapability, SessionListRow,
 };
 
 /// Computed `session.create` parameters and optional deferred `config.set` reasoning effort.
@@ -34,12 +38,20 @@ pub fn build_session_create_params(
         .and_then(RuntimeDescription::preferred_session_source)
         .unwrap_or("gui");
     let mut params = json!({ "source": source });
-    if let Some(req_id) = request_id.map(str::trim).filter(|s| !s.is_empty()) {
-        params["request_id"] = Value::String(req_id.to_string());
-    }
     let advertised = runtime.and_then(RuntimeDescription::session_create_parameters);
+    let key_field = match advertised.as_deref() {
+        Some(list) if list.contains(&"idempotency_key") && !list.contains(&"request_id") => {
+            "idempotency_key"
+        }
+        _ => "request_id",
+    };
+    if let Some(req_id) = request_id.map(str::trim).filter(|s| !s.is_empty()) {
+        params[key_field] = Value::String(req_id.to_string());
+    }
     let allows = |key: &str| match advertised.as_deref() {
-        Some(list) => list.contains(&key),
+        // Canonical `runtime.describe` advertises `CREATE_FIELDS | {title}` and omits the shared
+        // routing key `profile`, which both canonical and standalone `session.create` accept.
+        Some(list) => key == "profile" || list.contains(&key),
         None => matches!(key, "title" | "profile" | "model"),
     };
     for (key, value) in [("title", title), ("profile", profile), ("model", model)] {
@@ -53,6 +65,8 @@ pub fn build_session_create_params(
     if let Some(r) = reasoning_effort.map(str::trim).filter(|s| !s.is_empty()) {
         if allows("reasoning") {
             params["reasoning"] = Value::String(r.to_string());
+        } else if allows("reasoning_effort") {
+            params["reasoning_effort"] = Value::String(r.to_string());
         } else {
             deferred_reasoning = Some(r.to_string());
         }
@@ -82,7 +96,7 @@ pub fn build_session_interrupt_params(
 
 impl GatewayConnection {
     pub fn is_session_authority(&self) -> bool {
-        self.ready_payload().session_authority
+        self.effective_dialect() == SessionDialect::Canonical
     }
 
     pub async fn gateway_ping(&self) -> Result<bool> {
@@ -152,31 +166,9 @@ impl GatewayConnection {
         self.call_rpc("config.set", Some(params)).await
     }
 
-    pub async fn sessions_list(
-        &self,
-        scope: &str,
-        limit: u32,
-        include_hidden: bool,
-        profile: Option<&str>,
-    ) -> Result<Vec<SessionListRow>> {
-        let mut params = json!({
-            "limit": limit,
-            "include_hidden": include_hidden,
-        });
-        if self.is_session_authority() && !scope.trim().is_empty() {
-            params["scope"] = Value::String(scope.trim().to_string());
-        }
-        if let Some(p) = profile.map(str::trim).filter(|s| !s.is_empty()) {
-            params["profile"] = Value::String(p.to_string());
-        }
-        let value = self.call_rpc("session.list", Some(params)).await?;
-        let list_val = value.get("sessions").cloned().unwrap_or(value);
-        serde_json::from_value(list_val)
-            .map_err(|err| HermesError::Protocol(format!("invalid session.list result: {err}")))
-    }
-
-    /// Create a 1:1 session with idempotent `request_id`, sending only advertised parameters
-    /// and applying reasoning via `config.set` when `reasoning` is not advertised.
+    /// Create a 1:1 session using the connection's active dialect (`request_id` on canonical,
+    /// `idempotency_key` on standalone, never both), retrying at most once on a proven
+    /// pre-handler validation mismatch and never replaying after `session.create` succeeds.
     pub async fn session_create(
         &self,
         request_id: Option<&str>,
@@ -186,24 +178,71 @@ impl GatewayConnection {
         reasoning_effort: Option<&str>,
     ) -> Result<Value> {
         let runtime = self.runtime_description();
-        let plan = build_session_create_params(
-            runtime.as_ref(),
-            request_id,
-            title,
-            profile,
-            model,
-            reasoning_effort,
-        );
-        let result = self.call_rpc("session.create", Some(plan.params)).await?;
-        if let Some(effort) = plan.deferred_reasoning {
-            let sid = result
-                .get("session_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
+        let initial = self.effective_dialect();
+        let plan = match initial {
+            SessionDialect::Canonical => build_session_create_params(
+                runtime.as_ref(),
+                request_id,
+                title,
+                profile,
+                model,
+                reasoning_effort,
+            ),
+            SessionDialect::Standalone => build_standalone_session_create_params(
+                request_id,
+                title,
+                profile,
+                model,
+                reasoning_effort,
+                false,
+            ),
+        };
+
+        let (result, deferred) = match self
+            .call_rpc_detailed("session.create", Some(plan.params.clone()))
+            .await
+        {
+            Ok(val) => (val, plan.deferred_reasoning),
+            Err(RpcOutcomeError::Remote(rpc_err)) => {
+                let retry = classify_pre_handler_mismatch_for_sent(
+                    &rpc_err,
+                    "session.create",
+                    &plan.params,
+                )
+                .and_then(|mismatch| {
+                    retry_plan_for_session_create_mismatch(
+                        initial,
+                        &plan,
+                        &mismatch,
+                        runtime.as_ref(),
+                        request_id,
+                        title,
+                        profile,
+                        model,
+                        reasoning_effort,
+                    )
+                });
+                let Some((learned, retry_plan)) = retry else {
+                    return Err(HermesError::RpcError {
+                        code: rpc_err.code,
+                        message: rpc_err.message,
+                    });
+                };
+                self.set_learned_dialect(learned);
+                let val = self
+                    .call_rpc("session.create", Some(retry_plan.params))
+                    .await?;
+                (val, retry_plan.deferred_reasoning)
+            }
+            Err(RpcOutcomeError::Transport(err)) => return Err(err),
+        };
+
+        if let Some(effort) = deferred {
+            let sid = ["session_id", "id", "stored_session_id", "session_key"]
+                .into_iter()
+                .find_map(|k| {
                     result
-                        .get("stored_session_id")
+                        .get(k)
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
@@ -255,86 +294,43 @@ impl GatewayConnection {
         execution_generation: i64,
         profile: Option<&str>,
     ) -> Result<Value> {
+        let initial = self.effective_dialect();
         let params = build_session_interrupt_params(
-            self.is_session_authority(),
+            initial == SessionDialect::Canonical,
             session_id,
             execution_generation,
             profile,
         );
-        self.call_rpc("session.interrupt", Some(params)).await
-    }
-
-    pub async fn approval_respond(
-        &self,
-        session_id: &str,
-        execution_generation: i64,
-        prompt_id: &str,
-        choice: &str,
-    ) -> Result<Value> {
-        let params = if self.is_session_authority() {
-            json!({
-                "session_id": session_id,
-                "execution_generation": execution_generation,
-                "prompt_id": prompt_id,
-                "choice": choice,
-            })
-        } else {
-            json!({
-                "session_id": session_id,
-                "choice": choice,
-                "request_id": prompt_id,
-            })
-        };
-        self.call_rpc("approval.respond", Some(params)).await
-    }
-
-    pub async fn clarify_respond(
-        &self,
-        session_id: &str,
-        execution_generation: i64,
-        prompt_id: &str,
-        answer: &str,
-    ) -> Result<Value> {
-        if self.is_session_authority() {
-            self.call_rpc(
-                "clarify.respond",
-                Some(json!({
-                    "session_id": session_id,
-                    "execution_generation": execution_generation,
-                    "prompt_id": prompt_id,
-                    "answer": answer,
-                })),
-            )
+        match self
+            .call_rpc_detailed("session.interrupt", Some(params.clone()))
             .await
-        } else {
-            self.call_rpc(
-                "clarify.lock",
-                Some(json!({
-                    "request_id": prompt_id,
-                    "question_id": prompt_id,
-                    "answer": answer,
-                })),
-            )
-            .await
+        {
+            Ok(val) => Ok(val),
+            Err(RpcOutcomeError::Remote(rpc_err)) => {
+                let mismatch_opt = if initial == SessionDialect::Canonical {
+                    classify_pre_handler_mismatch_for_sent(&rpc_err, "session.interrupt", &params)
+                } else {
+                    classify_pre_handler_mismatch(&rpc_err, "session.interrupt")
+                };
+                if let Some(mismatch) = mismatch_opt
+                    .filter(|m| m.peer_dialect != initial && m.has_any(&["execution_generation"]))
+                {
+                    self.set_learned_dialect(mismatch.peer_dialect);
+                    let retry = build_session_interrupt_params(
+                        mismatch.peer_dialect == SessionDialect::Canonical,
+                        session_id,
+                        execution_generation,
+                        profile,
+                    );
+                    return self.call_rpc("session.interrupt", Some(retry)).await;
+                }
+                Err(HermesError::RpcError {
+                    code: rpc_err.code,
+                    message: rpc_err.message,
+                })
+            }
+            Err(RpcOutcomeError::Transport(err)) => Err(err),
         }
-    }
-
-    pub async fn send_message(&self, session_id: Option<&str>, text: &str) -> Result<Value> {
-        let mut params = Map::new();
-        params.insert("text".to_string(), Value::String(text.to_string()));
-        if let Some(sid) = session_id {
-            params.insert("session_id".to_string(), Value::String(sid.to_string()));
-        }
-        self.call_rpc("message.send", Some(Value::Object(params)))
-            .await
-    }
-
-    pub async fn respond_server_request(&self, request_id: &str, result: Value) -> Result<()> {
-        if !self.is_connected() {
-            return Err(HermesError::Disconnected);
-        }
-        let line = ServerPromptResponse::new(request_id, result).to_ndjson_line()?;
-        self.send_raw_text(line).await
     }
 
     pub async fn session_transcript(
@@ -348,7 +344,7 @@ impl GatewayConnection {
             "session_id".to_string(),
             Value::String(session_id.to_string()),
         );
-        if let Some(cur) = cursor {
+        if let Some(cur) = cursor.map(str::trim).filter(|s| !s.is_empty()) {
             params.insert("cursor".to_string(), Value::String(cur.to_string()));
         }
         if let Some(lim) = limit {
@@ -367,34 +363,6 @@ impl GatewayConnection {
         serde_json::from_value(value).map_err(|err| {
             HermesError::Protocol(format!("invalid session.transcript result: {err}"))
         })
-    }
-
-    pub async fn subagent_list(&self) -> Result<Vec<SubagentInfo>> {
-        let value = self.call_rpc("subagent.list", None).await?;
-        let list_val = value.get("subagents").cloned().unwrap_or(value);
-        serde_json::from_value(list_val)
-            .map_err(|err| HermesError::Protocol(format!("invalid subagent.list result: {err}")))
-    }
-
-    pub async fn subagent_tail(&self, subagent_id: &str) -> Result<Value> {
-        self.call_rpc("subagent.tail", Some(json!({ "subagent_id": subagent_id })))
-            .await
-    }
-
-    pub async fn subagent_steer(&self, subagent_id: &str, message: &str) -> Result<Value> {
-        self.call_rpc(
-            "subagent.steer",
-            Some(json!({ "subagent_id": subagent_id, "message": message })),
-        )
-        .await
-    }
-
-    pub async fn subagent_interrupt(&self, subagent_id: &str) -> Result<Value> {
-        self.call_rpc(
-            "subagent.interrupt",
-            Some(json!({ "subagent_id": subagent_id })),
-        )
-        .await
     }
 }
 

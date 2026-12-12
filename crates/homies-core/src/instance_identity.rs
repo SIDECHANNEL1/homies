@@ -196,13 +196,16 @@ impl AppState {
             }
 
             let preview = previews
-                .and_then(|pm| pm.get("previews").or(Some(pm)))
+                .and_then(|pm| {
+                    pm.get("sessions")
+                        .or_else(|| pm.get("previews"))
+                        .or(Some(pm))
+                })
                 .and_then(|m| {
                     m.get(&sid)
                         .or_else(|| (!raw_sid.is_empty()).then(|| m.get(&raw_sid)).flatten())
                 })
-                .and_then(|v| v.get("text"))
-                .and_then(Value::as_str)
+                .and_then(|v| v.get("text").and_then(Value::as_str).or_else(|| v.as_str()))
                 .map(str::to_string)
                 .or_else(|| row.preview.clone().filter(|p| !p.trim().is_empty()));
             let title = resolve_session_title(&row);
@@ -218,6 +221,16 @@ impl AppState {
                 chat.gateway_id = io_gateway.clone();
                 chat.runtime_session_id = None;
                 chat.needs_resubscribe = true;
+            } else if gateway_id == io_gateway
+                && !raw_sid.is_empty()
+                && raw_sid != chat.session_id
+                && chat.runtime_session_id.as_deref() != Some(raw_sid.as_str())
+            {
+                let was_unsubscribed = chat.runtime_session_id.is_none();
+                chat.runtime_session_id = Some(raw_sid);
+                if was_unsubscribed {
+                    chat.needs_resubscribe = true;
+                }
             }
             if !title.is_empty() {
                 chat.title = title;

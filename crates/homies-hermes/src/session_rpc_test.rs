@@ -25,10 +25,12 @@ fn runtime_with(sources: Vec<&str>, parameters: Vec<&str>) -> RuntimeDescription
 }
 
 #[test]
-fn session_create_sends_request_id_and_advertised_keys_only() {
-    let rt = runtime_with(vec!["tui", "desktop"], vec!["title", "model"]);
+fn session_create_preserves_request_id_and_routing_profile_across_runtime_metadata() {
+    // Older explicit metadata naming neither `request_id` nor `idempotency_key` and omitting `profile`:
+    // must not blindly downgrade `request_id` and must keep routing `profile`.
+    let older_rt = runtime_with(vec!["tui", "desktop"], vec!["title", "model"]);
     let plan = build_session_create_params(
-        Some(&rt),
+        Some(&older_rt),
         Some(" req-1 "),
         Some(" My Chat "),
         Some("yumeko"),
@@ -41,12 +43,39 @@ fn session_create_sends_request_id_and_advertised_keys_only() {
             "source": "desktop",
             "request_id": "req-1",
             "title": "My Chat",
+            "profile": "yumeko",
             "model": "gpt-5",
         })
     );
-    assert!(plan.params.get("profile").is_none());
+    assert!(plan.params.get("idempotency_key").is_none());
     assert!(plan.params.get("reasoning").is_none());
     assert_eq!(plan.deferred_reasoning.as_deref(), Some("high"));
+
+    // Current canonical `CREATE_FIELDS | {title}` omits shared routing `profile`.
+    let canonical_rt = runtime_with(
+        vec!["gui", "tui"],
+        vec!["request_id", "title", "model", "reasoning"],
+    );
+    let canonical_plan = build_session_create_params(
+        Some(&canonical_rt),
+        Some("req-canon"),
+        Some("My Chat"),
+        Some("yumeko"),
+        Some("gpt-5"),
+        Some("high"),
+    );
+    assert_eq!(
+        canonical_plan.params,
+        json!({
+            "source": "gui",
+            "request_id": "req-canon",
+            "title": "My Chat",
+            "profile": "yumeko",
+            "model": "gpt-5",
+            "reasoning": "high",
+        })
+    );
+    assert_eq!(canonical_plan.deferred_reasoning, None);
 }
 
 #[test]

@@ -18,6 +18,7 @@ mod engine_messaging;
 mod engine_messaging_intents;
 mod engine_messaging_reconcile;
 mod engine_reconnect;
+mod engine_room_sync;
 mod engine_sync;
 mod engine_turn_reconcile;
 mod engine_waiting;
@@ -32,6 +33,7 @@ pub mod room_aggregator;
 mod room_waiting;
 /// Cross-surface 1:1 session discovery across `stored` and `live` scopes.
 pub mod session_discovery;
+mod session_discovery_http;
 pub mod state;
 mod state_views;
 pub mod store;
@@ -68,3 +70,6 @@ pub use store_intents::{
 pub use turn_reconcile::{
     parse_replay_events, reconcile_direct_turn, AuthoritativeTurnState, TurnReconcileResult,
 };
+
+#[cfg(test)]
+mod compat_history_test;

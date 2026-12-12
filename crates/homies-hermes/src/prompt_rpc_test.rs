@@ -24,7 +24,7 @@ fn request<'a>(attachments: &'a [PromptAttachment]) -> PromptSubmitRequest<'a> {
 }
 
 #[test]
-fn canonical_params_carry_idempotency_keys_and_attachments() {
+fn canonical_params_carry_idempotency_keys_profile_and_attachments() {
     let files = [PromptAttachment {
         path: "/cache/a.png".into(),
         mime: "image/png".into(),
@@ -35,17 +35,17 @@ fn canonical_params_carry_idempotency_keys_and_attachments() {
         json!({
             "session_id": "s-1",
             "text": "hello",
+            "profile": "yumeko",
             "surface": "desktop",
             "submission_id": "sub-1",
             "input_id": "sub-1",
             "attachments": [{"path": "/cache/a.png", "mime": "image/png"}],
         })
     );
-    assert!(params.get("profile").is_none());
 }
 
 #[test]
-fn canonical_params_include_queued_and_model_override_when_set() {
+fn canonical_params_include_queued_and_model_override_object_when_set() {
     let req = PromptSubmitRequest {
         queued: true,
         model_override: Some(" gpt-5 "),
@@ -57,27 +57,40 @@ fn canonical_params_include_queued_and_model_override_when_set() {
         json!({
             "session_id": "s-1",
             "text": "hello",
+            "profile": "yumeko",
             "surface": "desktop",
             "submission_id": "sub-1",
             "input_id": "sub-1",
             "queued": true,
-            "model_override": "gpt-5",
+            "model_override": {"model": "gpt-5"},
         })
     );
 }
 
 #[test]
-fn legacy_params_stay_minimal_and_refuse_attachments() {
-    let req = PromptSubmitRequest {
+fn standalone_params_preserve_queued_and_refuse_attachments_or_model_override() {
+    let queued_req = PromptSubmitRequest {
         queued: true,
+        model_override: None,
+        ..request(&[])
+    };
+    let params = build_prompt_submit_params(false, &queued_req).unwrap();
+    assert_eq!(
+        params,
+        json!({
+            "session_id": "s-1",
+            "text": "hello",
+            "profile": "yumeko",
+            "queued": true,
+        })
+    );
+
+    let override_req = PromptSubmitRequest {
         model_override: Some("gpt-5"),
         ..request(&[])
     };
-    let params = build_prompt_submit_params(false, &req).unwrap();
-    assert_eq!(
-        params,
-        json!({"session_id": "s-1", "text": "hello", "profile": "yumeko"})
-    );
+    assert!(build_prompt_submit_params(false, &override_req).is_err());
+
     let files = [PromptAttachment {
         path: "/cache/a.png".into(),
         mime: "image/png".into(),

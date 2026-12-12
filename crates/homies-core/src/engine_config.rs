@@ -3,8 +3,11 @@
 use homies_security::{unwrap_master_key, wrap_master_key};
 use serde_json::Value;
 
+use crate::dto_commands::CoreEvent;
 use crate::engine::HomiesEngine;
 use crate::error::{CoreError, CoreResult};
+use crate::state::HostedRoomOwner;
+use crate::store::ConversationPref;
 
 pub(crate) fn norm_opt(opt: Option<&str>) -> Option<String> {
     opt.map(str::trim)
@@ -110,7 +113,9 @@ impl HomiesEngine {
                 .await?;
             let live = snap
                 .get("session_id")
+                .or_else(|| snap.get("id"))
                 .and_then(Value::as_str)
+                .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&target.session_id)
                 .to_string();
@@ -168,6 +173,148 @@ impl HomiesEngine {
             }
         }
         self.emit_state().await;
+        Ok(())
+    }
+
+    pub(crate) async fn list_subagents(&self, gateway_id: &str) -> CoreResult<()> {
+        let ws = self.clone_ws(gateway_id).await?;
+        let subs = ws.subagent_list().await?;
+        let mut st = self.state.write().await;
+        if let Some(gw) = st.gateways.get_mut(gateway_id) {
+            gw.subagents = subs;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn tail_subagent(
+        &self,
+        gateway_id: &str,
+        subagent_id: &str,
+    ) -> CoreResult<()> {
+        let ws = self.clone_ws(gateway_id).await?;
+        let tail = ws.subagent_tail(subagent_id).await?;
+        self.emit(CoreEvent::SubagentTailReceived {
+            gateway_id: gateway_id.to_string(),
+            subagent_id: subagent_id.to_string(),
+            tail,
+        });
+        Ok(())
+    }
+
+    /// Resolve the unambiguous owning profile for a hosted room on `gateway_id`, rejecting
+    /// cross-profile collisions or unverified owners on multi-profile gateways.
+    pub(crate) async fn hosted_room_profile(
+        &self,
+        gateway_id: &str,
+        room_id: &str,
+    ) -> CoreResult<Option<String>> {
+        let st = self.state.read().await;
+        let Some(gw) = st.gateways.get(gateway_id) else {
+            return Ok(None);
+        };
+        match gw.hosted_room_owners.get(room_id) {
+            Some(HostedRoomOwner::Profile(prof)) => Ok(prof.clone()),
+            Some(HostedRoomOwner::Ambiguous) => Err(CoreError::InvalidCommand(format!(
+                "hosted room '{room_id}' matched multiple profiles on gateway '{gateway_id}'"
+            ))),
+            None if gw.profiles.len() > 1 => Err(CoreError::InvalidCommand(format!(
+                "hosted room '{room_id}' has no verified owning profile on gateway '{gateway_id}'"
+            ))),
+            None => Ok(gw
+                .profiles
+                .first()
+                .map(|p| p.name.trim().to_string())
+                .filter(|s| !s.is_empty())),
+        }
+    }
+
+    /// Scan bounded `groups.log` pages to prove whether `event_id` is absent (`Ok(true)`) or
+    /// already committed (`Ok(false)`) before retrying an uncertain `-32000` group send.
+    pub(crate) async fn verify_hosted_group_event_absent(
+        &self,
+        gateway_id: &str,
+        room_id: &str,
+        event_id: &str,
+    ) -> CoreResult<bool> {
+        let profile = self.hosted_room_profile(gateway_id, room_id).await?;
+        let ws = self.clone_ws(gateway_id).await?;
+        let mut since: i64 = 0;
+        for _ in 0..25 {
+            let log = ws
+                .groups_log(room_id, since, Some(200), false, profile.as_deref())
+                .await?;
+            if log.events.iter().any(|ev| ev.event_id == event_id) {
+                return Ok(false);
+            }
+            if !log.has_more {
+                return Ok(true);
+            }
+            let next = crate::engine_room_sync::advance_room_log_cursor(
+                since,
+                &log.events,
+                log.cursor,
+                log.has_more,
+            );
+            if next <= since {
+                return Err(CoreError::InvalidCommand(
+                    "room log did not advance while verifying group send".into(),
+                ));
+            }
+            since = next;
+        }
+        Err(CoreError::InvalidCommand(
+            "room log exceeded verification bound".into(),
+        ))
+    }
+
+    pub(crate) async fn toggle_pref(
+        &self,
+        conversation_id: &str,
+        pin: Option<bool>,
+        archive: Option<bool>,
+    ) -> CoreResult<()> {
+        let pref = {
+            let mut st = self.state.write().await;
+            let cid = st.resolve_direct_id(conversation_id);
+            let entry = st.prefs.entry(cid.clone()).or_insert(ConversationPref {
+                conversation_id: cid,
+                is_pinned: false,
+                is_archived: false,
+            });
+            if let Some(p) = pin {
+                entry.is_pinned = p;
+            }
+            if let Some(a) = archive {
+                entry.is_archived = a;
+            }
+            entry.clone()
+        };
+        self.store
+            .lock()
+            .expect("store lock")
+            .save_conversation_pref(&pref)?;
+        Ok(())
+    }
+
+    pub(crate) async fn set_conversation_draft(
+        &self,
+        conversation_id: &str,
+        text: &str,
+    ) -> CoreResult<()> {
+        let cid = {
+            let mut st = self.state.write().await;
+            let cid = st.resolve_direct_id(conversation_id);
+            if text.is_empty() {
+                st.drafts_text.remove(&cid);
+            } else {
+                st.drafts_text.insert(cid.clone(), text.to_string());
+            }
+            cid
+        };
+        self.store
+            .lock()
+            .expect("store lock")
+            .save_draft(&cid, text)?;
         Ok(())
     }
 }

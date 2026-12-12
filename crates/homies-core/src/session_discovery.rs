@@ -2,7 +2,23 @@
 
 use std::collections::{HashMap, HashSet};
 
-use homies_hermes::{GatewayConnection, ProfileInfo, SessionListRow};
+use homies_hermes::{
+    GatewayConnection, GatewayHttpClient, HermesError, ProfileInfo, SessionListRow,
+    CANONICAL_SESSION_LIST_MAX_LIMIT,
+};
+
+use crate::session_discovery_http::fetch_supplemental_http_sessions;
+
+/// Standalone `session.list` accepts limits above canonical's 200 ceiling (no `scope`/`offset`).
+const STANDALONE_STORED_LIST_LIMIT: u32 = 1_000;
+
+/// Completeness of a cross-profile session discovery pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DiscoveryCompleteness {
+    Complete,
+    Partial,
+    AllFailed,
+}
 
 /// One discovered 1:1 session row paired with the profile it was queried under.
 #[derive(Debug, Clone, PartialEq)]
@@ -44,6 +60,7 @@ pub fn merge_discovered_sessions(
     batches: Vec<(Option<String>, Vec<SessionListRow>, Vec<SessionListRow>)>,
 ) -> Vec<DiscoveredSession> {
     let mut index_by_id: HashMap<String, usize> = HashMap::new();
+    let mut ambiguous_profiles: HashSet<String> = HashSet::new();
     let mut out: Vec<DiscoveredSession> = Vec::new();
 
     for (profile, stored, live) in batches {
@@ -97,8 +114,15 @@ pub fn merge_discovered_sessions(
                     (Some(a), Some(b)) => Some(a.max(b)),
                     (a, b) => a.or(b),
                 };
-                if existing.profile.is_none() && profile.is_some() {
-                    existing.profile = profile.clone();
+                match (&existing.profile, &profile) {
+                    (None, Some(_)) if !ambiguous_profiles.contains(&sid) => {
+                        existing.profile = profile.clone();
+                    }
+                    (Some(prev), Some(curr)) if prev != curr => {
+                        ambiguous_profiles.insert(sid.clone());
+                        existing.profile = None;
+                    }
+                    _ => {}
                 }
                 if existing.runtime_session_id.is_none() && !raw_sid.is_empty() && raw_sid != sid {
                     existing.runtime_session_id = Some(raw_sid.clone());
@@ -117,12 +141,23 @@ pub fn merge_discovered_sessions(
     out
 }
 
-/// Fetch `session.list` across `stored` and `live` scopes for each gateway profile.
+/// Fetch `session.list` / `session.active_list` across `stored` and `live` surfaces for each profile.
 pub async fn discover_gateway_sessions(
     ws: &GatewayConnection,
     profiles: &[ProfileInfo],
     include_hidden: bool,
 ) -> Vec<DiscoveredSession> {
+    discover_gateway_sessions_with_status(ws, None, profiles, include_hidden)
+        .await
+        .0
+}
+
+pub(crate) async fn discover_gateway_sessions_with_status(
+    ws: &GatewayConnection,
+    http: Option<&GatewayHttpClient>,
+    profiles: &[ProfileInfo],
+    include_hidden: bool,
+) -> (Vec<DiscoveredSession>, DiscoveryCompleteness) {
     let mut seen = HashSet::new();
     let mut targets: Vec<Option<String>> = Vec::new();
     for p in profiles {
@@ -135,24 +170,103 @@ pub async fn discover_gateway_sessions(
         targets.push(None);
     }
 
-    let mut batches = Vec::with_capacity(targets.len());
+    let mut batches = Vec::new();
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+
     for profile in targets {
         let prof_ref = profile.as_deref();
-        let stored = if ws.is_session_authority() {
-            ws.sessions_list("stored", 200, include_hidden, prof_ref)
-                .await
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let live = ws
-            .sessions_list("live", 100, include_hidden, prof_ref)
+        match ws
+            .sessions_list(
+                "stored",
+                STANDALONE_STORED_LIST_LIMIT,
+                include_hidden,
+                prof_ref,
+            )
             .await
-            .unwrap_or_default();
-        batches.push((profile, stored, live));
+        {
+            Ok(stored) => {
+                succeeded += 1;
+                let saturated = ws.is_session_authority()
+                    && stored.len() >= CANONICAL_SESSION_LIST_MAX_LIMIT as usize;
+                batches.push((profile.clone(), stored, Vec::new()));
+                if let Some(http_client) = http.filter(|_| saturated) {
+                    let (extra, complete) =
+                        fetch_supplemental_http_sessions(http_client, prof_ref).await;
+                    if !extra.is_empty() {
+                        batches.push((profile.clone(), extra, Vec::new()));
+                    }
+                    if !complete {
+                        failed += 1;
+                    }
+                }
+            }
+            Err(_) => {
+                failed += 1;
+            }
+        }
+
+        if ws.is_session_authority() {
+            match ws
+                .sessions_list(
+                    "live",
+                    CANONICAL_SESSION_LIST_MAX_LIMIT,
+                    include_hidden,
+                    prof_ref,
+                )
+                .await
+            {
+                Ok(live) => {
+                    succeeded += 1;
+                    batches.push((profile.clone(), Vec::new(), live));
+                }
+                Err(_) => {
+                    failed += 1;
+                }
+            }
+        } else {
+            match ws.sessions_active_list(prof_ref).await {
+                Ok(active_rows) => {
+                    succeeded += 1;
+                    for active in active_rows {
+                        let eff_profile = profile.clone().or_else(|| {
+                            active
+                                .profile
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        });
+                        batches.push((
+                            eff_profile,
+                            Vec::new(),
+                            vec![active.into_session_list_row()],
+                        ));
+                    }
+                }
+                Err(err) if is_method_not_found(&err) => {}
+                Err(_) => {
+                    failed += 1;
+                }
+            }
+        }
     }
 
-    merge_discovered_sessions(batches)
+    let completeness = if succeeded == 0 && failed > 0 {
+        DiscoveryCompleteness::AllFailed
+    } else if failed > 0 {
+        DiscoveryCompleteness::Partial
+    } else {
+        DiscoveryCompleteness::Complete
+    };
+    (merge_discovered_sessions(batches), completeness)
+}
+
+fn is_method_not_found(err: &HermesError) -> bool {
+    matches!(err, HermesError::RpcError { code, message } if *code == -32601 || {
+        let lower = message.to_ascii_lowercase();
+        lower.contains("method not found") || lower.contains("unknown method")
+    })
 }
 
 #[cfg(test)]

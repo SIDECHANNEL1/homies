@@ -89,18 +89,30 @@ impl HomiesEngine {
     ) -> CoreResult<()> {
         let target = self.direct_target(conv_id).await?;
         let http = self.clone_http(&target.gateway_id).await?;
-        let ws = self.clone_ws(&target.gateway_id).await.ok();
+        let ws = self
+            .clone_ws(&target.gateway_id)
+            .await
+            .ok()
+            .filter(|c| c.is_connected());
         if append_older {
-            let offset = self
+            let (offset, has_more, loaded) = self
                 .state
                 .read()
                 .await
                 .direct_chats
                 .get(&target.conversation_id)
-                .map_or(0, |chat| chat.history_offset);
-            let _ = self
+                .map_or((0, false, false), |chat| {
+                    (chat.history_offset, chat.has_more, chat.history_loaded)
+                });
+            if !has_more && (offset > 0 || loaded) {
+                return Ok(());
+            }
+            let res = self
                 .merge_history_page(&target, &http, ws.as_ref(), offset)
                 .await;
+            if ws.is_none() {
+                res?;
+            }
             return Ok(());
         }
 
@@ -122,9 +134,12 @@ impl HomiesEngine {
             }
         }
         if !merged {
-            let _ = self
+            let res = self
                 .merge_history_page(&target, &http, ws.as_ref(), 0)
                 .await;
+            if ws.is_none() {
+                res?;
+            }
         }
         Ok(())
     }
@@ -138,51 +153,44 @@ impl HomiesEngine {
         ws: Option<&GatewayConnection>,
         offset: u32,
     ) -> CoreResult<bool> {
-        let (rows, has_more, next_cursor) = match http
-            .post_history_page(
+        let active_ws = ws.filter(|c| c.is_connected());
+        let http_res = http
+            .post_history_page_for_profile(
                 &target.session_id,
                 HISTORY_PAGE_SIZE,
                 offset,
                 Some("latest"),
+                target.profile.as_deref(),
             )
-            .await
-        {
-            Ok(page) => {
-                let rows = page
-                    .get("messages")
-                    .or_else(|| page.get("items"))
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                let has_more = page
-                    .get("has_more")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(rows.len() as u32 >= HISTORY_PAGE_SIZE);
-                (rows, has_more, None)
-            }
-            Err(http_err) => {
-                let Some(ws_conn) = ws else {
-                    return Err(CoreError::Hermes(http_err));
-                };
-                let cursor = if offset > 0 {
-                    self.state
-                        .read()
-                        .await
-                        .direct_chats
-                        .get(&target.conversation_id)
-                        .and_then(|chat| chat.transcript_cursor.clone())
-                } else {
-                    None
-                };
-                let page = ws_conn
-                    .session_transcript(
-                        &target.session_id,
-                        cursor.as_deref(),
-                        Some(HISTORY_PAGE_SIZE),
-                    )
-                    .await?;
-                (page.items, page.has_more, Some(page.next_cursor))
-            }
+            .await;
+        let (rows, has_more, next_cursor, reach) = match http_res {
+            Ok(val) => match extract_http_history_page(val) {
+                Some((rows, has_more)) => {
+                    let reach = offset + rows.len() as u32;
+                    (rows, has_more, None, reach)
+                }
+                None => match active_ws {
+                    Some(ws_conn) => {
+                        self.fetch_ws_transcript_page(target, ws_conn, offset)
+                            .await?
+                    }
+                    None => {
+                        return Err(CoreError::Hermes(homies_hermes::HermesError::Protocol(
+                            format!(
+                                "invalid HTTP history response for '{}'",
+                                target.conversation_id
+                            ),
+                        )));
+                    }
+                },
+            },
+            Err(http_err) => match active_ws {
+                Some(ws_conn) => {
+                    self.fetch_ws_transcript_page(target, ws_conn, offset)
+                        .await?
+                }
+                None => return Err(CoreError::Hermes(http_err)),
+            },
         };
         let parsed = parse_history_rows(&target.conversation_id, &rows);
 
@@ -191,19 +199,101 @@ impl HomiesEngine {
             return Ok(false);
         };
         let before = chat.messages.clone();
+        let all_already_known = !parsed.is_empty()
+            && parsed
+                .iter()
+                .all(|m| before.iter().any(|existing| existing.id == m.id));
         let hold = holds_open_turn(chat);
         merge_history(&mut chat.messages, parsed, hold);
-        let reach = offset + rows.len() as u32;
+
+        let has_advancing_cursor = matches!(&next_cursor, Some(Some(_)));
+        let non_advancing_duplicate = !has_advancing_cursor
+            && offset > 0
+            && offset as usize >= before.len()
+            && all_already_known
+            && before == chat.messages;
+        let effective_has_more =
+            if non_advancing_duplicate || (rows.is_empty() && !has_advancing_cursor) {
+                false
+            } else {
+                has_more
+            };
         let had_more = chat.has_more;
-        if let Some(cursor) = next_cursor {
-            chat.transcript_cursor = cursor;
-        }
-        if reach > chat.history_offset || chat.history_offset == 0 {
-            // Only a page that extends the loaded window says whether older rows remain.
-            chat.history_offset = reach;
-            chat.has_more = has_more;
+        chat.history_loaded = true;
+        if offset >= chat.history_offset || reach > chat.history_offset {
+            chat.history_offset = reach.max(chat.history_offset);
+            chat.has_more = effective_has_more;
+            if let Some(cursor) = next_cursor {
+                chat.transcript_cursor = cursor;
+            }
+        } else if chat.transcript_cursor.is_none() {
+            chat.transcript_cursor = next_cursor.flatten();
         }
         Ok(before != chat.messages || had_more != chat.has_more)
+    }
+
+    async fn fetch_ws_transcript_page(
+        &self,
+        target: &DirectTarget,
+        ws_conn: &GatewayConnection,
+        offset: u32,
+    ) -> CoreResult<(Vec<Value>, bool, Option<Option<String>>, u32)> {
+        let saved_cursor = if offset > 0 {
+            self.state
+                .read()
+                .await
+                .direct_chats
+                .get(&target.conversation_id)
+                .and_then(|chat| chat.transcript_cursor.clone())
+                .map(|c| c.trim().to_string())
+                .filter(|c| !c.is_empty())
+        } else {
+            None
+        };
+
+        if offset > 0 && saved_cursor.is_none() {
+            // Seed cursor from page 1 when initial rows came from `session.resume`, then advance.
+            let head = ws_conn
+                .session_transcript(&target.session_id, None, Some(HISTORY_PAGE_SIZE))
+                .await?;
+            let head_next = head
+                .next_cursor
+                .map(|c| c.trim().to_string())
+                .filter(|c| !c.is_empty());
+            let Some(cur) = head_next.filter(|_| head.has_more && !head.items.is_empty()) else {
+                let reach = offset.max(head.items.len() as u32);
+                return Ok((head.items, false, Some(None), reach));
+            };
+            let older = ws_conn
+                .session_transcript(&target.session_id, Some(&cur), Some(HISTORY_PAGE_SIZE))
+                .await?;
+            let clean_next = older
+                .next_cursor
+                .map(|c| c.trim().to_string())
+                .filter(|c| !c.is_empty() && c.as_str() != cur.as_str());
+            let has_more = older.has_more && clean_next.is_some();
+            let mut combined = head.items;
+            let older_len = older.items.len() as u32;
+            combined.extend(older.items);
+            let reach = offset + older_len;
+            return Ok((combined, has_more, Some(clean_next), reach));
+        }
+
+        let page = ws_conn
+            .session_transcript(
+                &target.session_id,
+                saved_cursor.as_deref(),
+                Some(HISTORY_PAGE_SIZE),
+            )
+            .await?;
+        let clean_next = page
+            .next_cursor
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty() && saved_cursor.as_deref() != Some(c.as_str()));
+        let has_more =
+            page.has_more && clean_next.is_some() && (!page.items.is_empty() || offset > 0);
+        let reach = offset + page.items.len() as u32;
+        Ok((page.items, has_more, Some(clean_next), reach))
     }
 
     /// Bring the open direct chat up to date with its server transcript, so prompts and
@@ -272,12 +362,38 @@ impl HomiesEngine {
     }
 }
 
+fn extract_http_history_page(page: Value) -> Option<(Vec<Value>, bool)> {
+    if let Value::Array(rows) = page {
+        let has_more = !rows.is_empty() && rows.len() as u32 >= HISTORY_PAGE_SIZE;
+        return Some((rows, has_more));
+    }
+    let obj = page.as_object()?;
+    if obj.get("ok").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
+    let rows = obj
+        .get("messages")
+        .or_else(|| obj.get("items"))
+        .and_then(Value::as_array)?
+        .clone();
+    let has_more = if rows.is_empty() {
+        false
+    } else {
+        obj.get("has_more")
+            .and_then(Value::as_bool)
+            .unwrap_or(rows.len() as u32 >= HISTORY_PAGE_SIZE)
+    };
+    Some((rows, has_more))
+}
+
 /// Apply a `session.resume` snapshot: runtime session id, execution generation, and the
 /// transcript with its real row ids. Returns whether the snapshot carried any rows.
 pub(crate) fn apply_resume_snapshot(chat: &mut DirectChatRecord, snap: &Value) -> bool {
     if let Some(live) = snap
         .get("session_id")
+        .or_else(|| snap.get("id"))
         .and_then(Value::as_str)
+        .map(str::trim)
         .filter(|s| !s.is_empty())
     {
         chat.runtime_session_id = Some(live.to_string());
@@ -315,6 +431,7 @@ pub(crate) fn apply_resume_snapshot(chat: &mut DirectChatRecord, snap: &Value) -
         .unwrap_or(0);
     chat.history_offset = chat.history_offset.max(rows.len() as u32);
     chat.has_more = total > rows.len() as u64;
+    chat.history_loaded = true;
     true
 }
 
