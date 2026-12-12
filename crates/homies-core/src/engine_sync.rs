@@ -1,16 +1,16 @@
 //! Parallel fleet synchronization and active-room polling for `HomiesEngine`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use homies_hermes::{GroupsStateResult, RoomEvent, SessionListRow};
+use homies_hermes::{GroupsStateResult, RoomEvent};
 use serde_json::Value;
 
 use crate::dto_views::{RoomTransportKind, UnifiedMessage};
 use crate::engine::HomiesEngine;
 use crate::error::CoreResult;
-use crate::instance_identity::same_backend;
-use crate::session_discovery::{discover_gateway_sessions, durable_session_id};
+use crate::session_discovery::discover_gateway_sessions;
+use crate::state::session_visibility::partition_discovered_ids;
 
 impl HomiesEngine {
     /// Persist a live identity so the endpoint's alias keeps merging after a restart, even when
@@ -82,13 +82,7 @@ impl HomiesEngine {
         }
         let model_opts = ws.model_options(None, false).await.ok();
         let discovered = discover_gateway_sessions(&ws, &profiles, include_hidden).await;
-        let sessions: Vec<SessionListRow> = discovered.iter().map(|d| d.row.clone()).collect();
-        let idle_sids: HashSet<String> = discovered
-            .iter()
-            .filter(|d| !d.row.running)
-            .map(|d| durable_session_id(&d.row))
-            .filter(|id| !id.is_empty())
-            .collect();
+        let (idle_sids, session_ids) = partition_discovered_ids(&discovered);
         let subagents = ws.subagent_list().await.unwrap_or_default();
 
         let (rooms_supported, authority_gateway_id, seatable_profiles, hosted_rooms) =
@@ -178,11 +172,6 @@ impl HomiesEngine {
             }
         }
 
-        let session_ids: Vec<String> = sessions
-            .iter()
-            .map(|s| s.effective_id().to_string())
-            .filter(|id| !id.is_empty())
-            .collect();
         let previews_map = if caps_ok && !session_ids.is_empty() {
             http.post_latest_preview(&session_ids).await.ok()
         } else {
@@ -229,7 +218,6 @@ impl HomiesEngine {
             }
             gw_entry.seatable_profiles = seatable_profiles;
             gw_entry.links = links;
-            gw_entry.sessions = sessions;
             gw_entry.hosted_rooms = hosted_rooms;
             gw_entry.room_states = room_states;
             gw_entry.drafts = drafts;
@@ -240,19 +228,14 @@ impl HomiesEngine {
             gw_entry.waiting_raw = waiting_raw;
             gw_entry.subagents = subagents;
 
-            let migrations =
-                st.ingest_discovered_sessions(gateway_id, discovered, previews_map.as_ref());
+            let migrations = st.apply_gateway_discovery(
+                gateway_id,
+                discovered,
+                previews_map.as_ref(),
+                include_hidden,
+            );
             st.recompute_unified_rooms(&fleet);
-            let reconcile_cids: Vec<String> = st
-                .direct_chats
-                .values()
-                .filter(|chat| {
-                    same_backend(&st.gateways, &chat.gateway_id, gateway_id)
-                        && chat.active_admission_id.is_some()
-                        && idle_sids.contains(&chat.session_id)
-                })
-                .map(|chat| chat.conversation_id.clone())
-                .collect();
+            let reconcile_cids = st.idle_admission_conversations(gateway_id, &idle_sids);
             (migrations, reconcile_cids)
         };
         self.persist_key_migrations(&migrations).await?;

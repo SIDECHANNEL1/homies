@@ -13,8 +13,11 @@ use serde_json::Value;
 
 use crate::engine::HomiesEngine;
 use crate::error::CoreResult;
-use crate::message_merge::{retag_conversation, upsert_message};
+use crate::message_merge::retag_conversation;
 use crate::session_discovery::{durable_session_id, resolve_session_title, DiscoveredSession};
+use crate::state::session_visibility::{
+    chat_matches_discovered_sid, merge_direct_chat_records, profiles_compatible, SessionVisibility,
+};
 use crate::state::{AppState, DirectChatRecord, GatewayRuntimeState};
 use crate::store::ConversationPref;
 use crate::turn_complete::{seal_on_idle_row, unix_now};
@@ -149,16 +152,18 @@ impl AppState {
                 runtime_session_id: None,
             })
             .collect();
-        self.ingest_discovered_sessions(gateway_id, discovered, previews)
+        self.ingest_discovered_sessions_with_mode(gateway_id, discovered, previews, false)
     }
 
-    /// Upsert direct chats from cross-profile, `stored` + `live` discovered sessions.
-    pub(crate) fn ingest_discovered_sessions(
+    /// Upsert direct chats while recording whether the query widened into hidden sessions.
+    pub(crate) fn ingest_discovered_sessions_with_mode(
         &mut self,
         gateway_id: &str,
         sessions: Vec<DiscoveredSession>,
         previews: Option<&Value>,
+        include_hidden: bool,
     ) -> Vec<KeyMigration> {
+        let query_visibility = SessionVisibility::from_query(include_hidden);
         let io_gateway = canonical_gateway_id(&self.gateways, gateway_id);
         let mut aliases: Vec<String> = self
             .gateways
@@ -190,28 +195,33 @@ impl AppState {
                 .runtime_session_id
                 .unwrap_or_else(|| row.effective_id().to_string());
             let key = direct_conversation_key(&self.gateways, gateway_id, &sid);
+            let row_prof = item.profile.as_deref();
+            let key_compatible = self
+                .direct_chats
+                .get(&key)
+                .is_none_or(|c| profiles_compatible(c.profile.as_deref(), row_prof));
+            if !key_compatible {
+                continue;
+            }
             for alias in &aliases {
                 for cand in std::iter::once(sid.as_str())
                     .chain((!raw_sid.is_empty()).then_some(raw_sid.as_str()))
                     .chain(row.lineage_ids.iter().map(|s| s.trim()))
                     .filter(|s| !s.is_empty())
                 {
-                    migrations.extend(self.adopt_direct_chat(&format!("dm:{alias}:{cand}"), &key));
+                    let legacy = format!("dm:{alias}:{cand}");
+                    if self.can_adopt_for_profile(&legacy, row_prof) {
+                        migrations.extend(self.adopt_direct_chat(&legacy, &key));
+                    }
                 }
             }
-            let matches_sid = |chat: &DirectChatRecord| {
-                chat.session_id == sid
-                    || (!raw_sid.is_empty()
-                        && (chat.session_id == raw_sid
-                            || chat.runtime_session_id.as_deref() == Some(raw_sid.as_str())))
-            };
             let extra_staged: Vec<String> = self
                 .direct_chats
                 .iter()
                 .filter(|(cid, chat)| {
                     cid.as_str() != key
                         && same_backend(&self.gateways, &chat.gateway_id, gateway_id)
-                        && matches_sid(chat)
+                        && chat_matches_discovered_sid(chat, &sid, &raw_sid, row_prof)
                 })
                 .map(|(cid, _)| cid.clone())
                 .collect();
@@ -232,10 +242,12 @@ impl AppState {
             let title = resolve_session_title(&row);
             let row_ts = row.last_active.or(row.started_at).unwrap_or(0.0) as i64;
             let has_rows = row.message_count > 0 || row.live_message_count.unwrap_or(0) > 0;
-            let chat = self
-                .direct_chats
-                .entry(key.clone())
-                .or_insert_with(|| DirectChatRecord::new(&key, &io_gateway, &sid, &title));
+            let chat = self.direct_chats.entry(key.clone()).or_insert_with(|| {
+                let mut rec = DirectChatRecord::new(&key, &io_gateway, &sid, &title);
+                rec.visibility = query_visibility;
+                rec
+            });
+            chat.visibility = chat.visibility.merge(query_visibility);
             chat.session_id = sid;
             if chat.gateway_id != io_gateway {
                 // The canonical alias changed: live events must be re-subscribed through it.
@@ -300,7 +312,7 @@ impl AppState {
             retag_conversation(&mut old.messages, legacy, canonical);
             old.conversation_id = canonical.to_string();
             match self.direct_chats.get_mut(canonical) {
-                Some(kept) => merge_chat(kept, old),
+                Some(kept) => merge_direct_chat_records(kept, old),
                 None => {
                     self.direct_chats.insert(canonical.to_string(), old);
                 }
@@ -367,39 +379,6 @@ impl AppState {
         let chats = &self.direct_chats;
         self.direct_aliases
             .retain(|_, canonical| chats.contains_key(canonical));
-    }
-}
-
-fn merge_chat(kept: &mut DirectChatRecord, old: DirectChatRecord) {
-    for msg in old.messages {
-        upsert_message(&mut kept.messages, msg);
-    }
-    if kept.runtime_session_id.is_none() && kept.gateway_id == old.gateway_id {
-        kept.runtime_session_id = old.runtime_session_id;
-    }
-    if kept.title.trim().is_empty() && !old.title.trim().is_empty() {
-        kept.title = old.title;
-    }
-    kept.profile = kept.profile.take().or(old.profile);
-    kept.model = kept.model.take().or(old.model);
-    kept.provider = kept.provider.take().or(old.provider);
-    kept.reasoning_effort = kept.reasoning_effort.take().or(old.reasoning_effort);
-    kept.last_preview = kept.last_preview.take().or(old.last_preview);
-    kept.running |= old.running;
-    kept.has_more |= old.has_more;
-    kept.updated_at = kept.updated_at.max(old.updated_at);
-    kept.execution_generation = kept.execution_generation.max(old.execution_generation);
-    kept.history_offset = kept.history_offset.max(old.history_offset);
-    kept.active_admission_id = kept.active_admission_id.take().or(old.active_admission_id);
-    kept.last_event_seq = kept.last_event_seq.max(old.last_event_seq);
-    kept.replay_epoch = kept.replay_epoch.take().or(old.replay_epoch);
-    kept.transcript_cursor = kept.transcript_cursor.take().or(old.transcript_cursor);
-    if kept.streaming_text.is_empty() && kept.streaming_thinking.is_empty() {
-        kept.streaming_text = old.streaming_text;
-        kept.streaming_thinking = old.streaming_thinking;
-    }
-    if kept.tool_events.is_empty() {
-        kept.tool_events = old.tool_events;
     }
 }
 

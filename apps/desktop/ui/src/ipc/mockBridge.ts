@@ -30,6 +30,7 @@ export class MockCoreBridge implements CoreBridge {
   private pendingRingsByGateway: Record<string, CallRing[]> = {};
   public readonly dispatchedCommands: CoreCommand[] = [];
   public readonly identityStore = new MockIdentityStore();
+  public includeHiddenSessions = false;
   private seenIntentIds = new Set<string>();
   private seq = 100;
 
@@ -163,6 +164,10 @@ export class MockCoreBridge implements CoreBridge {
             ? { ...g, connected: command.command === "connect_gateway" }
             : g,
         );
+        this.emitState();
+        return;
+      case "set_include_hidden_sessions":
+        this.includeHiddenSessions = command.include_hidden;
         this.emitState();
         return;
       case "auto_import_local": {

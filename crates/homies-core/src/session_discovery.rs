@@ -4,6 +4,8 @@ use std::collections::{HashMap, HashSet};
 
 use homies_hermes::{GatewayConnection, HermesError, ProfileInfo, SessionListRow};
 
+use crate::state::session_visibility::profiles_compatible;
+
 /// One discovered 1:1 session row paired with the profile it was queried under.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DiscoveredSession {
@@ -66,10 +68,13 @@ pub fn merge_discovered_sessions(
                 continue;
             }
             let raw_sid = row.effective_id().to_string();
+            let row_profile = profile.clone().or_else(|| row.profile.clone());
             if row.resolved_id.is_none()
                 && !row.id.trim().is_empty()
                 && row.id.trim() != sid
-                && index_by_id.contains_key(row.id.trim())
+                && index_by_id.get(row.id.trim()).is_some_and(|&idx| {
+                    profiles_compatible(out[idx].profile.as_deref(), row_profile.as_deref())
+                })
             {
                 sid = row.id.trim().to_string();
             }
@@ -79,16 +84,22 @@ pub fn merge_discovered_sessions(
             if row.session_id.trim().is_empty() {
                 row.session_id = sid.clone();
             }
-            let row_profile = profile.clone().or_else(|| row.profile.clone());
+            let direct_match = index_by_id.get(&sid).copied().filter(|&idx| {
+                profiles_compatible(out[idx].profile.as_deref(), row_profile.as_deref())
+            });
             let ancestor_match = row
                 .lineage_ids
                 .iter()
                 .map(|a| a.trim())
                 .filter(|a| !a.is_empty() && *a != sid)
-                .find_map(|a| index_by_id.get(a).copied());
+                .find_map(|a| {
+                    index_by_id.get(a).copied().filter(|&idx| {
+                        profiles_compatible(out[idx].profile.as_deref(), row_profile.as_deref())
+                    })
+                });
 
-            if let Some(pos) = index_by_id.get(&sid).copied().or(ancestor_match) {
-                let is_tip_promoting_ancestor = !index_by_id.contains_key(&sid);
+            if let Some(pos) = direct_match.or(ancestor_match) {
+                let is_tip_promoting_ancestor = direct_match.is_none();
                 let existing = &mut out[pos];
                 if is_tip_promoting_ancestor {
                     let prev_sid = durable_session_id(&existing.row);
@@ -180,7 +191,7 @@ pub fn merge_discovered_sessions(
                         index_by_id.entry(clean.to_string()).or_insert(pos);
                     }
                 }
-                index_by_id.insert(sid, pos);
+                index_by_id.entry(sid).or_insert(pos);
                 out.push(DiscoveredSession {
                     row,
                     profile: row_profile,

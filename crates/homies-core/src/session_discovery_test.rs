@@ -466,3 +466,133 @@ async fn non_authority_and_scope_rejecting_gateways_discover_unscoped_null_title
     assert_eq!(discovered[1].row.title, "Standalone Sibling");
     assert_eq!(na_log.lock().unwrap().len(), 1);
 }
+
+#[test]
+fn hidden_session_visibility_respects_backend_and_profile_boundaries() {
+    use homies_hermes::FleetRegistry;
+
+    use crate::state::AppState;
+
+    let mut st = AppState::new(false);
+    st.gateways.insert(
+        "gw-a".into(),
+        GatewayRuntimeState {
+            endpoint_id: "gw-a".into(),
+            connected: true,
+            session_authority: true,
+            instance_id: Some("inst-a".into()),
+            ..Default::default()
+        },
+    );
+    st.gateways.insert(
+        "gw-b".into(),
+        GatewayRuntimeState {
+            endpoint_id: "gw-b".into(),
+            connected: true,
+            session_authority: true,
+            instance_id: Some("inst-b".into()),
+            ..Default::default()
+        },
+    );
+    let mut fleet = FleetRegistry::new();
+    let ep_a = AgentEndpoint::new("gw-a", "Gateway A", "http://127.0.0.1:9101");
+    let ep_b = AgentEndpoint::new("gw-b", "Gateway B", "http://127.0.0.1:9102");
+    fleet.upsert(ep_a).unwrap();
+    fleet.upsert(ep_b).unwrap();
+
+    let row = |id: &str, title: &str| SessionListRow {
+        id: id.into(),
+        title: title.into(),
+        ..Default::default()
+    };
+    let has_conv = |state: &AppState, id: &str| {
+        state
+            .snapshot(&fleet)
+            .conversations
+            .iter()
+            .any(|c| c.id == id)
+    };
+
+    // 1. Normal discovery across profiles on inst-a and on distinct backend inst-b.
+    let normal_a = merge_discovered_sessions(vec![
+        (
+            Some("default".into()),
+            vec![row("vis-def", "Default Visible")],
+            Vec::new(),
+        ),
+        (
+            Some("work".into()),
+            vec![row("vis-work", "Work Visible")],
+            Vec::new(),
+        ),
+    ]);
+    st.apply_gateway_discovery("gw-a", normal_a, None, false);
+
+    let normal_b = merge_discovered_sessions(vec![(
+        Some("default".into()),
+        vec![row("shared-sid", "Backend B Normal")],
+        Vec::new(),
+    )]);
+    st.apply_gateway_discovery("gw-b", normal_b, None, false);
+
+    // 2. Opt-in widened discovery on inst-a discovers hidden sessions per profile, including shared-sid on work.
+    st.set_hidden_sessions_enabled(true);
+    let wide_a = merge_discovered_sessions(vec![
+        (
+            Some("default".into()),
+            vec![
+                row("vis-def", "Default Visible"),
+                row("hid-def", "Default Hidden"),
+            ],
+            Vec::new(),
+        ),
+        (
+            Some("work".into()),
+            vec![
+                row("vis-work", "Work Visible"),
+                row("hid-work", "Work Hidden"),
+                row("shared-sid", "Work Hidden Shared"),
+            ],
+            Vec::new(),
+        ),
+    ]);
+    st.apply_gateway_discovery("gw-a", wide_a, None, true);
+    assert!(has_conv(&st, "dm:inst-a:hid-def"));
+    assert!(has_conv(&st, "dm:inst-a:hid-work"));
+    assert!(has_conv(&st, "dm:inst-a:shared-sid"));
+    assert!(has_conv(&st, "dm:inst-b:shared-sid"));
+
+    // 3. Disabling hidden sessions removes inst-a's widened-only rows while keeping inst-b's normal shared-sid.
+    st.set_hidden_sessions_enabled(false);
+    // A normal row under a conflicting profile ("default" vs "work") must not unhide work's hidden session.
+    let cross_profile_normal = merge_discovered_sessions(vec![(
+        Some("default".into()),
+        vec![
+            row("vis-def", "Default Visible"),
+            row("shared-sid", "Wrong Profile"),
+        ],
+        Vec::new(),
+    )]);
+    st.apply_gateway_discovery("gw-a", cross_profile_normal, None, false);
+
+    assert!(has_conv(&st, "dm:inst-a:vis-def"));
+    assert!(has_conv(&st, "dm:inst-a:vis-work"));
+    assert!(has_conv(&st, "dm:inst-b:shared-sid"));
+    assert!(!has_conv(&st, "dm:inst-a:hid-def"));
+    assert!(!has_conv(&st, "dm:inst-a:hid-work"));
+    assert!(!has_conv(&st, "dm:inst-a:shared-sid"));
+
+    // 4. Seeing hid-work normally under its own profile ("work") restores only hid-work.
+    let unhide_work = merge_discovered_sessions(vec![(
+        Some("work".into()),
+        vec![
+            row("vis-work", "Work Visible"),
+            row("hid-work", "Work Restored"),
+        ],
+        Vec::new(),
+    )]);
+    st.apply_gateway_discovery("gw-a", unhide_work, None, false);
+    assert!(has_conv(&st, "dm:inst-a:hid-work"));
+    assert!(!has_conv(&st, "dm:inst-a:hid-def"));
+    assert!(!has_conv(&st, "dm:inst-a:shared-sid"));
+}

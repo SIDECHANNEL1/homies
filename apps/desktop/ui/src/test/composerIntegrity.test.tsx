@@ -1,9 +1,10 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ChatComposer } from "../components/ChatComposer";
 import { ConversationSidebar } from "../components/ConversationSidebar";
 import { NewChatModal } from "../components/NewChatModal";
-import type { GatewayView, UnifiedConversationSummary } from "../types/core";
+import { MockCoreBridge } from "../ipc/mockBridge";
+import type { CoreCommand, GatewayView, UnifiedConversationSummary } from "../types/core";
 
 afterEach(cleanup);
 
@@ -284,5 +285,236 @@ describe("NewChatModal and ConversationSidebar session controls", () => {
       room_id: "ops",
       name: "Ops Renamed",
     });
+  });
+
+  it("ConversationSidebar filters direct chats by deduped gateway alias with negative controls", () => {
+    const localGw = makeGateway({
+      gateway_id: "gw-local",
+      display_name: "Local Hermes",
+      instance_id: "inst-shared",
+      loopback: true,
+    });
+    const yumekoGw = makeGateway({
+      gateway_id: "gw-yumeko",
+      display_name: "Yumeko",
+      base_http_url: "https://yumeko.example.com",
+      instance_id: "inst-shared",
+      loopback: false,
+    });
+    const otherGw = makeGateway({
+      gateway_id: "gw-other",
+      display_name: "Other VPS",
+      base_http_url: "https://other.example.com",
+      instance_id: "inst-other",
+      loopback: false,
+    });
+    const unknownGwA = makeGateway({
+      gateway_id: "gw-unk-a",
+      display_name: "Legacy A",
+      base_http_url: "https://unk-a.example.com",
+      instance_id: null,
+      loopback: false,
+    });
+    const unknownGwB = makeGateway({
+      gateway_id: "gw-unk-b",
+      display_name: "Legacy B",
+      base_http_url: "https://unk-b.example.com",
+      instance_id: null,
+      loopback: false,
+    });
+
+    const aliasedChat = makeConversation({
+      id: "dm:inst-shared:s1",
+      title: "Shared Backend Chat",
+      gateway_id: "gw-local",
+      participating_gateway_ids: ["gw-local", "gw-yumeko"],
+    });
+    const distinctChat = makeConversation({
+      id: "dm:inst-other:s2",
+      title: "Distinct Backend Chat",
+      gateway_id: "gw-other",
+      participating_gateway_ids: ["gw-other"],
+    });
+    const unknownChatA = makeConversation({
+      id: "dm:gw-unk-a:s3",
+      title: "Unknown A Chat",
+      gateway_id: "gw-unk-a",
+      participating_gateway_ids: ["gw-unk-a"],
+    });
+    const localOnlyGroup = makeConversation({
+      id: "room:local-only",
+      kind: "group",
+      title: "Local Hosted Group",
+      gateway_id: "gw-local",
+      participating_gateway_ids: ["gw-local"],
+      room_id: "local-only",
+    });
+
+    const gateways = [localGw, yumekoGw, otherGw, unknownGwA, unknownGwB];
+    const conversations = [aliasedChat, distinctChat, unknownChatA, localOnlyGroup];
+
+    const { rerender } = render(
+      <ConversationSidebar
+        conversations={conversations}
+        gateways={gateways}
+        scopeFilter="all"
+        gatewayFilterId="gw-yumeko"
+        openConversationId={null}
+        onClearGatewayFilter={vi.fn()}
+        onOpenPalette={vi.fn()}
+        onOpenNewChat={vi.fn()}
+        onOpenNewGroup={vi.fn()}
+        onDispatch={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+
+    expect(screen.getByText("Shared Backend Chat")).toBeInTheDocument();
+    expect(screen.queryByText("Distinct Backend Chat")).not.toBeInTheDocument();
+    expect(screen.queryByText("Unknown A Chat")).not.toBeInTheDocument();
+    expect(screen.queryByText("Local Hosted Group")).not.toBeInTheDocument();
+
+    rerender(
+      <ConversationSidebar
+        conversations={conversations}
+        gateways={gateways}
+        scopeFilter="all"
+        gatewayFilterId="gw-unk-b"
+        openConversationId={null}
+        onClearGatewayFilter={vi.fn()}
+        onOpenPalette={vi.fn()}
+        onOpenNewChat={vi.fn()}
+        onOpenNewGroup={vi.fn()}
+        onDispatch={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+
+    expect(screen.queryByText("Unknown A Chat")).not.toBeInTheDocument();
+    expect(screen.queryByText("Shared Backend Chat")).not.toBeInTheDocument();
+  });
+
+  it("ConversationSidebar dispatches set_include_hidden_sessions on toggle on, off, and dismiss", async () => {
+    const bridge = new MockCoreBridge();
+    const onDispatch = vi.fn((cmd: CoreCommand) => bridge.dispatch(cmd));
+    const visibleConv = makeConversation({ id: "dm:gw-local:vis", title: "Visible Chat" });
+    const archivedConv = makeConversation({
+      id: "dm:gw-local:arch",
+      title: "Archived Chat",
+      is_archived: true,
+    });
+
+    render(
+      <ConversationSidebar
+        conversations={[visibleConv, archivedConv]}
+        gateways={[makeGateway()]}
+        scopeFilter="all"
+        gatewayFilterId={null}
+        openConversationId={null}
+        onClearGatewayFilter={vi.fn()}
+        onOpenPalette={vi.fn()}
+        onOpenNewChat={vi.fn()}
+        onOpenNewGroup={vi.fn()}
+        onDispatch={onDispatch}
+      />,
+    );
+
+    expect(onDispatch).not.toHaveBeenCalled();
+    expect(bridge.includeHiddenSessions).toBe(false);
+    expect(screen.queryByText("Archived Chat")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByLabelText("Show hidden conversations"));
+    await waitFor(() => expect(bridge.includeHiddenSessions).toBe(true));
+    expect(onDispatch).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(JSON.stringify(bridge.dispatchedCommands[0]))).toEqual({
+      command: "set_include_hidden_sessions",
+      include_hidden: true,
+    });
+    expect(screen.getByText("Archived Chat")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByLabelText("Hide archived conversations"));
+    await waitFor(() => expect(bridge.includeHiddenSessions).toBe(false));
+    expect(onDispatch).toHaveBeenCalledTimes(2);
+    expect(bridge.dispatchedCommands[1]).toEqual({
+      command: "set_include_hidden_sessions",
+      include_hidden: false,
+    });
+    expect(screen.queryByText("Archived Chat")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByLabelText("Show hidden conversations"));
+    await waitFor(() => expect(bridge.includeHiddenSessions).toBe(true));
+    expect(onDispatch).toHaveBeenCalledTimes(3);
+
+    fireEvent.click(screen.getByRole("button", { name: "Hide" }));
+    await waitFor(() => expect(bridge.includeHiddenSessions).toBe(false));
+    expect(onDispatch).toHaveBeenCalledTimes(4);
+    expect(bridge.dispatchedCommands[3]).toEqual({
+      command: "set_include_hidden_sessions",
+      include_hidden: false,
+    });
+    expect(screen.queryByText("Archived Chat")).not.toBeInTheDocument();
+  });
+
+  it("ConversationSidebar ignores stale hidden-session responses and rolls back on dispatch error", async () => {
+    const deferred: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
+    const onDispatch = vi.fn(
+      () =>
+        new Promise<void>((resolve, reject) => {
+          deferred.push({ resolve, reject });
+        }),
+    );
+    const archivedConv = makeConversation({
+      id: "dm:gw-local:arch",
+      title: "Archived Chat",
+      is_archived: true,
+    });
+
+    render(
+      <ConversationSidebar
+        conversations={[makeConversation(), archivedConv]}
+        gateways={[makeGateway()]}
+        scopeFilter="all"
+        gatewayFilterId={null}
+        openConversationId={null}
+        onClearGatewayFilter={vi.fn()}
+        onOpenPalette={vi.fn()}
+        onOpenNewChat={vi.fn()}
+        onOpenNewGroup={vi.fn()}
+        onDispatch={onDispatch}
+      />,
+    );
+
+    // Toggle on (#1 pending), then dismiss (#2 pending) before #1 settles.
+    fireEvent.click(screen.getByLabelText("Show hidden conversations"));
+    expect(screen.getByText("Archived Chat")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Hide" }));
+    expect(screen.queryByText("Archived Chat")).not.toBeInTheDocument();
+
+    await act(async () => {
+      deferred[1].resolve();
+      deferred[0].resolve();
+    });
+    expect(screen.queryByText("Archived Chat")).not.toBeInTheDocument();
+
+    // Toggle on (#3 pending), toggle off (#4 resolves), then #3 rejects late -> ignored.
+    fireEvent.click(screen.getByLabelText("Show hidden conversations"));
+    fireEvent.click(screen.getByLabelText("Hide archived conversations"));
+    await act(async () => {
+      deferred[3].resolve();
+      deferred[2].reject(new Error("Stale failure"));
+    });
+    expect(screen.queryByText("Archived Chat")).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    // Active toggle on (#5) rejects -> rolls back and renders error alert.
+    fireEvent.click(screen.getByLabelText("Show hidden conversations"));
+    expect(screen.getByText("Archived Chat")).toBeInTheDocument();
+    await act(async () => {
+      deferred[4].reject(new Error("Discovery failed"));
+    });
+    await waitFor(() => expect(screen.queryByText("Archived Chat")).not.toBeInTheDocument());
+    expect(screen.getByLabelText("Show hidden conversations")).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+    expect(screen.getByRole("alert")).toHaveTextContent("Discovery failed");
   });
 });

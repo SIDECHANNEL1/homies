@@ -60,6 +60,10 @@ impl fmt::Debug for CoreCommand {
                 .field("gateway_id", gateway_id)
                 .finish(),
             Self::RefreshAll => f.write_str("RefreshAll"),
+            Self::SetIncludeHiddenSessions { include_hidden } => f
+                .debug_struct("SetIncludeHiddenSessions")
+                .field("include_hidden", include_hidden)
+                .finish(),
             Self::SetupGatewayMultiplayer {
                 gateway_id,
                 profile,
