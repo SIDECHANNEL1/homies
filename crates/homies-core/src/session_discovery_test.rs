@@ -22,7 +22,17 @@ use crate::store::LocalIndexStore;
 
 type RpcLog = Arc<Mutex<Vec<(String, Value)>>>;
 
-async fn spawn_discovery_gateway<F>(mut handler: F) -> (String, RpcLog)
+async fn spawn_discovery_gateway<F>(handler: F) -> (String, RpcLog)
+where
+    F: FnMut(&str, &Value) -> std::result::Result<Value, (i64, String)> + Send + 'static,
+{
+    spawn_discovery_gateway_with_authority(true, handler).await
+}
+
+async fn spawn_discovery_gateway_with_authority<F>(
+    session_authority: bool,
+    handler: F,
+) -> (String, RpcLog)
 where
     F: FnMut(&str, &Value) -> std::result::Result<Value, (i64, String)> + Send + 'static,
 {
@@ -30,58 +40,66 @@ where
     let addr = listener.local_addr().unwrap();
     let log: RpcLog = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&log);
+    let handler = Arc::new(Mutex::new(handler));
 
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
-            let mut ws = accept_hdr_async(stream, |req: &Request, mut resp: Response| {
-                if let Some(proto) = req.headers().get("sec-websocket-protocol") {
-                    if let Ok(val) = proto.to_str() {
-                        if let Some(first) = val
-                            .split(',')
-                            .next()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        {
-                            if let Ok(hv) = first.parse() {
-                                resp.headers_mut().insert("sec-websocket-protocol", hv);
+            let recorded = Arc::clone(&recorded);
+            let handler = Arc::clone(&handler);
+            tokio::spawn(async move {
+                let Ok(mut ws) = accept_hdr_async(stream, |req: &Request, mut resp: Response| {
+                    if let Some(proto) = req.headers().get("sec-websocket-protocol") {
+                        if let Ok(val) = proto.to_str() {
+                            if let Some(first) = val
+                                .split(',')
+                                .next()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                if let Ok(hv) = first.parse() {
+                                    resp.headers_mut().insert("sec-websocket-protocol", hv);
+                                }
                             }
                         }
                     }
-                }
-                Ok(resp)
-            })
-            .await
-            .unwrap();
-            let ready = json!({
-                "jsonrpc": "2.0",
-                "method": "gateway.ready",
-                "params": {"session_authority": true}
-            });
-            if ws
-                .send(Message::Text(format!("{ready}\n").into()))
+                    Ok(resp)
+                })
                 .await
-                .is_err()
-            {
-                continue;
-            }
-            while let Some(Ok(Message::Text(txt))) = ws.next().await {
-                for frame in parse_ndjson_frames(&txt).unwrap() {
-                    if let IncomingFrame::ServerRequest(req) = frame {
-                        let params = req.params.clone().unwrap_or(Value::Null);
-                        recorded
-                            .lock()
-                            .unwrap()
-                            .push((req.method.clone(), params.clone()));
-                        let resp = match handler(&req.method, &params) {
-                            Ok(val) => RpcResponse::ok(req.id, val),
-                            Err((code, msg)) => RpcResponse::err(req.id, code, msg, None),
-                        };
-                        let _ = ws
-                            .send(Message::Text(resp.to_ndjson_line().unwrap().into()))
-                            .await;
+                else {
+                    return;
+                };
+                let ready = json!({
+                    "jsonrpc": "2.0",
+                    "method": "gateway.ready",
+                    "params": {"session_authority": session_authority}
+                });
+                if ws
+                    .send(Message::Text(format!("{ready}\n").into()))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                    for frame in parse_ndjson_frames(&txt).unwrap() {
+                        if let IncomingFrame::ServerRequest(req) = frame {
+                            let params = req.params.clone().unwrap_or(Value::Null);
+                            recorded
+                                .lock()
+                                .unwrap()
+                                .push((req.method.clone(), params.clone()));
+                            let outcome = (handler.lock().unwrap())(&req.method, &params);
+                            let resp = match outcome {
+                                Ok(val) => RpcResponse::ok(req.id, val),
+                                Err((code, msg)) => RpcResponse::err(req.id, code, msg, None),
+                            };
+                            let _ = ws
+                                .send(Message::Text(resp.to_ndjson_line().unwrap().into()))
+                                .await;
+                        }
                     }
                 }
-            }
+            });
         }
     });
 
@@ -268,4 +286,201 @@ async fn sync_discovers_stored_and_live_sessions_across_profiles_without_fake_ti
         .filter(|(m, _)| m == "session.list")
         .count();
     assert_eq!(list_calls, 4);
+}
+
+#[test]
+fn durable_session_id_and_merge_reject_missing_identity_and_fold_lineage() {
+    let missing_both = SessionListRow {
+        session_id: "   ".into(),
+        id: String::new(),
+        title: "Orphan".into(),
+        resolved_id: Some("ghost-target".into()),
+        ..Default::default()
+    };
+    assert_eq!(durable_session_id(&missing_both), "");
+
+    let ancestor = SessionListRow {
+        id: "seg-1".into(),
+        title: "Old segment".into(),
+        message_count: 10,
+        ..Default::default()
+    };
+    let tip = SessionListRow {
+        id: "seg-2".into(),
+        title: String::new(),
+        last_active: Some(1700000800.0),
+        message_count: 14,
+        lineage_ids: vec!["seg-1".into(), "seg-2".into()],
+        ..Default::default()
+    };
+    let sibling = SessionListRow {
+        session_id: "sib-1".into(),
+        title: "Valid sibling".into(),
+        ..Default::default()
+    };
+
+    let merged = merge_discovered_sessions(vec![(
+        Some("default".into()),
+        vec![missing_both, ancestor, tip],
+        vec![sibling],
+    )]);
+    assert_eq!(merged.len(), 2);
+    assert_eq!(durable_session_id(&merged[0].row), "seg-2");
+    assert_eq!(merged[0].row.title, "Old segment");
+    assert_eq!(merged[0].row.last_active, Some(1700000800.0));
+    assert_eq!(durable_session_id(&merged[1].row), "sib-1");
+}
+
+#[tokio::test]
+async fn sync_discovers_mixed_null_optionals_and_stored_row_shapes_with_valid_siblings() {
+    let dir = tempdir().unwrap();
+    let store =
+        LocalIndexStore::open_at(dir.path().join("index.sqlite3"), MasterKey::generate()).unwrap();
+    let engine = Arc::new(
+        HomiesEngine::new(
+            Arc::new(MemoryKeyStore::new()),
+            store,
+            MasterKey::generate(),
+        )
+        .unwrap(),
+    );
+
+    let (url, _) = spawn_discovery_gateway(|method, params| match method {
+        "profiles.list" => Ok(json!({"profiles": [{"name": "default", "active": true}]})),
+        "session.list" => match params["scope"].as_str() {
+            Some("stored") => Ok(json!({
+                "sessions": [
+                    {
+                        "id": "stored-null-1",
+                        "title": null,
+                        "preview": null,
+                        "source": null,
+                        "model": null,
+                        "started_at": null,
+                        "last_active": 1700000900.0,
+                        "message_count": null,
+                        "is_active": true,
+                        "pinned": true,
+                        "archived": null,
+                        "_lineage_root_id": "anc-0",
+                        "_lineage_ids": ["anc-0", "stored-null-1"]
+                    },
+                    {
+                        "session_id": "stored-sibling-2",
+                        "id": "stored-sibling-2",
+                        "title": "Valid Sibling Thread",
+                        "preview": "Sibling preview",
+                        "started_at": 1700000500.0,
+                        "message_count": 5,
+                        "running": false,
+                        "model": "gpt-5"
+                    }
+                ],
+                "scope": "stored"
+            })),
+            Some("live") => Ok(json!([
+                {
+                    "session_id": "rt-sib-2",
+                    "resolved_id": "stored-sibling-2",
+                    "title": null,
+                    "running": true
+                }
+            ])),
+            other => panic!("unexpected scope: {other:?}"),
+        },
+        "subagent.list" | "model.options" => Ok(json!([])),
+        _ => Err((-32601, "unused".into())),
+    })
+    .await;
+
+    let ep = AgentEndpoint::new("gw", "Gateway", &url);
+    let http = GatewayHttpClient::new(ep.clone(), GatewayCredentials::default()).unwrap();
+    let ws = engine
+        .gateway_client
+        .connect_with_http(&http, &WsAuth::Token(String::new()))
+        .await
+        .unwrap();
+    engine.fleet.lock().unwrap().upsert(ep).unwrap();
+    {
+        let mut st = engine.state.write().await;
+        st.gateways.insert(
+            "gw".into(),
+            GatewayRuntimeState {
+                endpoint_id: "gw".into(),
+                connected: true,
+                session_authority: true,
+                instance_id: Some("inst-1".into()),
+                ..Default::default()
+            },
+        );
+        st.direct_chats.insert(
+            "dm:inst-1:anc-0".into(),
+            DirectChatRecord::new("dm:inst-1:anc-0", "gw", "anc-0", ""),
+        );
+        st.drafts_text
+            .insert("dm:inst-1:anc-0".into(), "unsent draft".into());
+        st.open_conversation_id = Some("dm:inst-1:anc-0".into());
+    }
+    engine.connections.lock().await.insert(
+        "gw".into(),
+        ConnectedGateway {
+            http,
+            ws,
+            ws_task: tokio::spawn(async {}),
+            sync_lock: Default::default(),
+            display_name: "Gateway".into(),
+        },
+    );
+
+    engine.sync_one_gateway("gw").await.unwrap();
+
+    let st = engine.state.read().await;
+    assert!(!st.direct_chats.contains_key("dm:inst-1:anc-0"));
+    let untitled = &st.direct_chats["dm:inst-1:stored-null-1"];
+    assert_eq!(untitled.title, "");
+    assert_eq!(untitled.updated_at, 1700000900);
+    assert!(!untitled.running);
+    assert!(st.prefs["dm:inst-1:stored-null-1"].is_pinned);
+    assert_eq!(st.drafts_text["dm:inst-1:stored-null-1"], "unsent draft");
+    assert_eq!(
+        st.open_conversation_id.as_deref(),
+        Some("dm:inst-1:stored-null-1")
+    );
+
+    let sibling = &st.direct_chats["dm:inst-1:stored-sibling-2"];
+    assert_eq!(sibling.title, "Valid Sibling Thread");
+    assert!(sibling.running);
+    assert_eq!(sibling.model.as_deref(), Some("gpt-5"));
+}
+
+#[tokio::test]
+async fn non_authority_and_scope_rejecting_gateways_discover_unscoped_null_title_rows() {
+    let (na_url, na_log) = spawn_discovery_gateway_with_authority(false, |method, params| {
+        assert_eq!(method, "session.list");
+        assert!(
+            params.get("scope").is_none(),
+            "non-authority session.list must omit scope"
+        );
+        Ok(json!({
+            "sessions": [
+                {"id": "na-null", "title": null, "preview": null, "started_at": null},
+                {"id": "na-valid", "title": "Standalone Sibling", "started_at": 1700000100.0}
+            ]
+        }))
+    })
+    .await;
+    let ep = AgentEndpoint::new("na", "Standalone", &na_url);
+    let http = GatewayHttpClient::new(ep, GatewayCredentials::default()).unwrap();
+    let client = homies_hermes::GatewayClient::new().unwrap();
+    let ws = client
+        .connect_with_http(&http, &WsAuth::Token(String::new()))
+        .await
+        .unwrap();
+    let discovered = discover_gateway_sessions(&ws, &[], false).await;
+    assert_eq!(discovered.len(), 2);
+    assert_eq!(durable_session_id(&discovered[0].row), "na-null");
+    assert_eq!(discovered[0].row.title, "");
+    assert_eq!(durable_session_id(&discovered[1].row), "na-valid");
+    assert_eq!(discovered[1].row.title, "Standalone Sibling");
+    assert_eq!(na_log.lock().unwrap().len(), 1);
 }
