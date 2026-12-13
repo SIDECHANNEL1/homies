@@ -1,6 +1,6 @@
 //! Engine-level session resume, replay, and `prompt.receipt` reconciliation helpers.
 
-use homies_hermes::{GatewayConnection, PromptOutcome, PromptReceipt};
+use homies_hermes::{GatewayConnection, HermesError, PromptOutcome, PromptReceipt};
 use serde_json::{json, Value};
 
 use crate::dto_views::ToolEventView;
@@ -8,10 +8,28 @@ use crate::engine::HomiesEngine;
 use crate::engine_history::{apply_resume_snapshot, DirectTarget};
 use crate::engine_messaging::now_secs;
 use crate::error::{CoreError, CoreResult};
+use crate::history_parse::row_message_id;
 use crate::instance_identity::same_backend;
+use crate::message_merge::mark_submission_sent;
+use crate::state::{AppState, DirectChatRecord};
 use crate::store_intents::{OutboundIntent, OutboundIntentKind, OutboundIntentStatus};
-use crate::turn_complete::{seal_open_turn, unix_now};
+use crate::turn_complete::{seal_open_turn, unix_now, TURN_ERROR_KIND};
 use crate::turn_reconcile::{parse_replay_events, reconcile_direct_turn, AuthoritativeTurnState};
+
+#[path = "turn_recovery.rs"]
+mod recovery;
+#[path = "turn_recovery_scope.rs"]
+mod scope;
+#[path = "turn_timeout.rs"]
+mod timeout;
+use recovery::*;
+use scope::*;
+use timeout::*;
+enum ReceiptLookup {
+    Found(Box<PromptReceipt>),
+    Unavailable(bool),
+    TransportError,
+}
 
 impl HomiesEngine {
     /// Reconcile every open or unsubscribed direct chat on `gateway_id` after connect or replay gap.
@@ -29,16 +47,18 @@ impl HomiesEngine {
     ) -> CoreResult<()> {
         let conv_ids: Vec<String> = {
             let mut st = self.state.write().await;
-            let open_intent_convs: Vec<(String, Option<String>)> = st
+            let open: Vec<(String, Option<String>)> = st
                 .open_intents
                 .values()
                 .filter(|i| {
-                    i.kind == OutboundIntentKind::DirectSend
-                        && i.payload.gateway_id.as_deref() == Some(gateway_id)
+                    is_active_send_intent(i)
+                        && i.payload.gateway_id.as_deref().is_some_and(|gid| {
+                            gid == gateway_id || same_backend(&st.gateways, gid, gateway_id)
+                        })
                 })
-                .map(|i| (i.conversation_id.clone(), i.payload.admission_id.clone()))
+                .map(|i| (st.resolve_direct_id(&i.conversation_id), real_intent_adm(i)))
                 .collect();
-            for (cid, adm) in &open_intent_convs {
+            for (cid, adm) in &open {
                 if let (Some(adm_id), Some(chat)) = (adm, st.direct_chats.get_mut(cid)) {
                     if chat.active_admission_id.is_none() {
                         chat.active_admission_id = Some(adm_id.clone());
@@ -48,22 +68,19 @@ impl HomiesEngine {
             let mut ids: Vec<String> = st
                 .direct_chats
                 .values()
-                .filter(|chat| {
-                    same_backend(&st.gateways, &chat.gateway_id, gateway_id)
-                        && (chat.needs_resubscribe
-                            || chat.running
-                            || chat.active_admission_id.is_some())
+                .filter(|c| {
+                    same_backend(&st.gateways, &c.gateway_id, gateway_id)
+                        && (c.needs_resubscribe || c.running || c.active_admission_id.is_some())
                 })
-                .map(|chat| chat.conversation_id.clone())
+                .map(|c| c.conversation_id.clone())
                 .collect();
-            for (cid, _) in open_intent_convs {
+            for (cid, _) in open {
                 if st.direct_chats.contains_key(&cid) && !ids.contains(&cid) {
                     ids.push(cid);
                 }
             }
             ids
         };
-
         for conv_id in conv_ids {
             let _ = self.reconcile_chat_with_ws(&conv_id, ws).await;
         }
@@ -76,232 +93,283 @@ impl HomiesEngine {
         conv_id: &str,
         ws: &GatewayConnection,
     ) -> CoreResult<AuthoritativeTurnState> {
-        let (session_id, profile, last_seq, prev_epoch, admission_id) = {
+        self.reconcile_chat_inner(conv_id, ws, None, None).await
+    }
+
+    async fn reconcile_chat_inner(
+        &self,
+        conv_id: &str,
+        ws: &GatewayConnection,
+        mut timeout_intent: Option<&mut OutboundIntent>,
+        pre_base: Option<ChatBaseline>,
+    ) -> CoreResult<AuthoritativeTurnState> {
+        let is_timeout = timeout_intent.is_some();
+        let (base, real_adm, active_intent) = {
             let st = self.state.read().await;
             let resolved = st.resolve_direct_id(conv_id);
             let Some(chat) = st.direct_chats.get(&resolved) else {
                 return Ok(AuthoritativeTurnState::Idle);
             };
-            let intent_adm = st
-                .open_intents
-                .values()
-                .find(|i| {
-                    i.kind == OutboundIntentKind::DirectSend
-                        && i.conversation_id == resolved
-                        && i.payload.admission_id.is_some()
-                })
-                .and_then(|i| i.payload.admission_id.clone());
-            (
-                chat.session_id.clone(),
-                chat.profile.clone(),
-                chat.last_event_seq,
-                chat.replay_epoch.clone(),
-                chat.active_admission_id.clone().or(intent_adm),
-            )
+            let intent = match timeout_intent.as_deref() {
+                Some(i) => Some(i.clone()),
+                None => latest_active_intent(&st, &resolved, chat),
+            };
+            let adm = chat
+                .active_admission_id
+                .clone()
+                .filter(|a| intent.as_ref().is_none_or(|i| a != &i.payload.wire_id))
+                .or_else(|| intent.as_ref().and_then(real_intent_adm));
+            let base = pre_base.unwrap_or_else(|| ChatBaseline::capture(&st, chat, ws));
+            (base, adm, intent)
         };
 
-        let snap = ws.session_resume(&session_id, profile.as_deref()).await?;
-        let live_sid = snap
-            .get("session_id")
-            .or_else(|| snap.get("id"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&session_id)
-            .to_string();
-        let resume_epoch = snap
-            .get("replay_epoch")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .or_else(|| ws.ready_payload().replay_epoch.clone());
-        let resume_running = snap.get("running").and_then(Value::as_bool);
-        let resume_seq = snap
-            .get("last_seq")
-            .or_else(|| snap.get("latest_seq"))
-            .and_then(Value::as_i64);
-        let epoch_matches = match (&prev_epoch, &resume_epoch) {
-            (Some(prev), Some(curr)) => prev == curr,
-            _ => true,
+        let snap = match ws
+            .session_resume(&base.session_id, base.profile.as_deref())
+            .await
+        {
+            Ok(s) => s,
+            Err(_) if is_timeout => {
+                if let Some(i) = timeout_intent.as_deref_mut() {
+                    self.keep_timeout_pending(i, &base, false).await?;
+                }
+                return Ok(AuthoritativeTurnState::Running {
+                    admission_id: real_adm,
+                });
+            }
+            Err(err) => return Err(err.into()),
         };
 
-        let replayed = if epoch_matches {
-            ws.session_events_since(&live_sid, last_seq, profile.as_deref())
+        let live_sid = snap_str(&snap, "session_id")
+            .or_else(|| snap_str(&snap, "id"))
+            .unwrap_or_else(|| base.session_id.clone());
+        let epoch =
+            snap_str(&snap, "replay_epoch").or_else(|| ws.ready_payload().replay_epoch.clone());
+        let same_epoch =
+            matches!((&base.expected_epoch, &epoch), (Some(a), Some(b)) if !a.is_empty() && a == b);
+        let epoch_matches = match (&base.expected_epoch, &epoch) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => true,
+            _ => false,
+        };
+        let resume_run = snap_field(&snap, "running").and_then(Value::as_bool);
+        if is_timeout && (!same_epoch || resume_run != Some(false)) {
+            if let Some(i) = timeout_intent.as_deref_mut() {
+                self.keep_timeout_pending(i, &base, false).await?;
+            }
+            return Ok(AuthoritativeTurnState::Running {
+                admission_id: real_adm,
+            });
+        }
+
+        let pre_ok = {
+            let st = self.state.read().await;
+            let resolved = st.resolve_direct_id(conv_id);
+            st.direct_chats.get(&resolved).is_some_and(|c| {
+                c.session_id == base.session_id
+                    && c.profile == base.profile
+                    && !chat_advanced(c, &base)
+                    && active_intent
+                        .as_ref()
+                        .is_none_or(|i| !is_timeout || !has_newer_turn(&st, &resolved, c, i))
+                    && snapshot_matches_chat(
+                        &snap,
+                        &st,
+                        &resolved,
+                        c,
+                        base.gw_profile.as_deref(),
+                        same_epoch,
+                    )
+                    && (!epoch_matches
+                        || !is_stale_snapshot(&snap, c.execution_generation, c.last_event_seq))
+            })
+        };
+        if is_timeout && !pre_ok {
+            if let Some(i) = timeout_intent.as_deref_mut() {
+                self.keep_timeout_pending(i, &base, false).await?;
+            }
+            return Ok(AuthoritativeTurnState::Running {
+                admission_id: real_adm,
+            });
+        }
+
+        let want_replay =
+            epoch_matches && pre_ok && (!is_timeout || snap.get("messages").is_none());
+        let replayed = if want_replay {
+            ws.session_events_since(&live_sid, base.last_seq, base.profile.as_deref())
                 .await
                 .ok()
-                .map(|val| parse_replay_events(&val))
+                .map(|v| parse_replay_events(&v))
                 .unwrap_or_default()
         } else {
             Vec::new()
         };
 
-        let receipt = if let Some(adm_id) = admission_id.as_deref() {
-            ws.prompt_receipt(adm_id, true).await.ok()
+        let lookup = if is_timeout {
+            ReceiptLookup::Unavailable(false)
         } else {
-            None
+            lookup_reconcile_receipt(ws, real_adm.as_deref(), active_intent.as_ref()).await
         };
 
-        let result = {
+        let mut valid_receipt = None;
+        let mut receipt_unavail = false;
+        let mut completed_no_receipt = false;
+        let mut settled_empty = false;
+        let mut rejected = false;
+        let resolved_id;
+        let state = {
             let mut st = self.state.write().await;
-            let resolved = st.resolve_direct_id(conv_id);
-            let Some(chat) = st.direct_chats.get_mut(&resolved) else {
+            resolved_id = st.resolve_direct_id(conv_id);
+            let wire = active_intent.as_ref().map(|i| i.payload.wire_id.as_str());
+            match lookup {
+                ReceiptLookup::Found(mut r) => {
+                    if wire.is_some_and(|w| r.admission_id.as_deref() == Some(w)) {
+                        r.admission_id = None;
+                    }
+                    if check_receipt(
+                        &r,
+                        &st,
+                        &resolved_id,
+                        Some(&live_sid),
+                        real_adm.as_deref(),
+                        active_intent.as_ref(),
+                    )
+                    .0
+                    {
+                        valid_receipt = Some(*r);
+                    }
+                }
+                ReceiptLookup::Unavailable(_) => receipt_unavail = true,
+                ReceiptLookup::TransportError => {}
+            }
+            let Some(chk) = st.direct_chats.get(&resolved_id) else {
                 return Ok(AuthoritativeTurnState::Idle);
             };
-            chat.runtime_session_id = Some(live_sid);
-            chat.needs_resubscribe = false;
-            if let Some(gen_val) = snap.get("execution_generation").and_then(Value::as_i64) {
-                chat.execution_generation = gen_val;
-            }
-            if let Some(epoch) = resume_epoch {
-                chat.replay_epoch = Some(epoch);
-            }
-            let res = reconcile_direct_turn(chat, &replayed, receipt.as_ref(), unix_now());
-            if let Some(seq) = resume_seq {
-                chat.last_event_seq = chat.last_event_seq.max(seq);
-            }
-            if admission_id.is_none()
-                && resume_running == Some(false)
-                && chat.running
-                && !res.state.is_terminal()
+            let snap_seq = resume_seq(&snap);
+            let seq_fresh = snap_seq.is_some() || chk.last_event_seq == base.last_seq;
+            let snap_ok = snapshot_matches_chat(
+                &snap,
+                &st,
+                &resolved_id,
+                chk,
+                base.gw_profile.as_deref(),
+                same_epoch,
+            ) && (!epoch_matches
+                || !is_stale_snapshot(&snap, chk.execution_generation, chk.last_event_seq));
+            if chk.session_id != base.session_id
+                || chk.profile != base.profile
+                || chat_advanced(chk, &base)
+                || active_intent
+                    .as_ref()
+                    .is_some_and(|i| has_newer_turn(&st, &resolved_id, chk, i))
+                || (is_timeout && (!snap_ok || !seq_fresh))
             {
-                seal_open_turn(chat, None, unix_now());
-            }
-            if !epoch_matches || res.state.is_terminal() {
-                let _ = apply_resume_snapshot(chat, &snap);
-            }
-            res
-        };
-
-        if let Some(ref r) = receipt {
-            self.sync_intents_for_receipt(conv_id, r).await?;
-        }
-        Ok(result.state)
-    }
-
-    /// Reconcile a `prompt.submit` timeout via `prompt.receipt` without falsely marking failed.
-    pub(crate) async fn handle_submit_timeout(
-        &self,
-        target: &DirectTarget,
-        ws: &GatewayConnection,
-        intent: &mut OutboundIntent,
-    ) -> CoreResult<()> {
-        let lookup_id = intent
-            .payload
-            .admission_id
-            .clone()
-            .unwrap_or_else(|| intent.payload.wire_id.clone());
-        let verified_receipt = if ws.is_session_authority() {
-            ws.prompt_receipt(&lookup_id, true)
-                .await
-                .ok()
-                .filter(|r| !matches!(r.outcome, PromptOutcome::Other(_)))
-        } else {
-            None
-        };
-        match verified_receipt {
-            Some(receipt) => {
-                if let Some(durable_sid) = receipt.session_id.as_deref() {
-                    intent.conversation_id = self
-                        .adopt_admission_session(
-                            &target.conversation_id,
-                            &target.gateway_id,
-                            durable_sid,
-                        )
-                        .await?;
-                }
-                if let Some(adm) = receipt.admission_id.clone() {
-                    intent.payload.admission_id = Some(adm);
-                }
-                let state = {
-                    let mut st = self.state.write().await;
-                    let resolved = st.resolve_direct_id(&intent.conversation_id);
-                    if let Some(chat) = st.direct_chats.get_mut(&resolved) {
-                        reconcile_direct_turn(chat, &[], Some(&receipt), unix_now()).state
-                    } else {
-                        AuthoritativeTurnState::Idle
+                rejected = true;
+                current_chat_state(chk)
+            } else {
+                let chat = st.direct_chats.get_mut(&resolved_id).expect("checked");
+                if snap_ok {
+                    chat.runtime_session_id = Some(live_sid);
+                    chat.needs_resubscribe = false;
+                    if let Some(gv) = snap_i64(&snap, "execution_generation") {
+                        if !epoch_matches || gv >= chat.execution_generation {
+                            chat.execution_generation = gv;
+                        }
                     }
-                };
-                self.update_intent_from_receipt(intent, &receipt).await?;
-                self.emit_state().await;
-                if let AuthoritativeTurnState::Failed { reason, .. } = state {
-                    return Err(CoreError::InvalidCommand(reason));
+                    if let Some(ep) = epoch {
+                        chat.replay_epoch = Some(ep);
+                    }
                 }
-                Ok(())
-            }
-            None => {
+                let evs = if snap_ok { replayed.as_slice() } else { &[] };
+                let mut res = reconcile_direct_turn(chat, evs, valid_receipt.as_ref(), unix_now());
+                if snap_ok {
+                    if let Some(seq) = snap_seq {
+                        chat.last_event_seq = chat.last_event_seq.max(seq);
+                    }
+                }
+                let was_open = chat.running
+                    || chat.active_admission_id.is_some()
+                    || active_intent.is_some()
+                    || has_open_buffers(chat);
+                if valid_receipt.is_none()
+                    && receipt_unavail
+                    && same_epoch
+                    && snap_ok
+                    && seq_fresh
+                    && chat.last_event_seq <= snap_seq.unwrap_or(base.last_seq)
+                    && resume_run == Some(false)
+                    && !res.state.is_terminal()
+                    && was_open
                 {
-                    let mut st = self.state.write().await;
-                    let resolved = st.resolve_direct_id(&intent.conversation_id);
-                    if let Some(chat) = st.direct_chats.get_mut(&resolved) {
-                        chat.running = false;
+                    let had_adm = real_adm.is_some() || chat.active_admission_id.is_some();
+                    if let Some(done) =
+                        recover_idle_turn(chat, &snap, !evs.is_empty(), had_adm, unix_now())
+                    {
+                        confirm_pending_row(chat, active_intent.as_ref());
+                        res.state = done;
+                        completed_no_receipt = true;
+                    } else {
+                        res.state = AuthoritativeTurnState::Idle;
+                        settled_empty = true;
+                    }
+                } else if snap_ok && (!epoch_matches || res.state.is_terminal()) {
+                    let has_auth = valid_receipt.is_some()
+                        || res.state.is_terminal()
+                        || res.state.is_open()
+                        || active_intent.is_some();
+                    let min_g = if epoch_matches {
+                        chat.execution_generation
+                    } else {
+                        valid_receipt
+                            .as_ref()
+                            .and_then(|r| r.execution_generation)
+                            .unwrap_or(0)
+                    };
+                    let min_s = if epoch_matches {
+                        chat.last_event_seq
+                    } else {
+                        0
+                    };
+                    apply_snapshot_guarded(chat, &snap, has_auth, min_g, min_s);
+                    if res.state.is_terminal() && valid_receipt.is_none() {
+                        if matches!(res.state, AuthoritativeTurnState::Completed { .. }) {
+                            confirm_pending_row(chat, active_intent.as_ref());
+                        }
+                        completed_no_receipt = true;
                     }
                 }
-                intent.payload.status = OutboundIntentStatus::Submitting;
-                intent.payload.failure_reason =
-                    Some("prompt.submit timed out; outcome is uncertain".to_string());
-                intent.payload.failure_retryable = Some(false);
-                intent.updated_at = now_secs();
+                res.state
+            }
+        };
+
+        if let Some(intent) = timeout_intent {
+            if rejected || (!completed_no_receipt && !settled_empty) {
+                self.keep_timeout_pending(intent, &base, false).await?;
+            } else {
+                if settled_empty && real_intent_adm(intent).is_none() {
+                    intent.payload.admission_id = None;
+                    intent.payload.status = OutboundIntentStatus::Submitting;
+                    intent.updated_at = now_secs();
+                } else if completed_no_receipt {
+                    apply_terminal_to_intent(intent, &state);
+                }
                 self.persist_intent(intent).await?;
                 self.emit_state().await;
-                Err(CoreError::Hermes(homies_hermes::HermesError::Timeout))
             }
+            return Ok(state);
         }
-    }
-
-    async fn sync_intents_for_receipt(
-        &self,
-        conv_id: &str,
-        receipt: &PromptReceipt,
-    ) -> CoreResult<()> {
-        let matching: Vec<OutboundIntent> = self
-            .state
-            .read()
-            .await
-            .open_intents
-            .values()
-            .filter(|i| {
-                i.kind == OutboundIntentKind::DirectSend
-                    && (receipt.admission_id.is_some()
-                        && i.payload.admission_id == receipt.admission_id
-                        || i.conversation_id == conv_id
-                            && receipt.submission_id.as_deref() == Some(i.payload.wire_id.as_str()))
-            })
-            .cloned()
-            .collect();
-        for mut intent in matching {
-            self.update_intent_from_receipt(&mut intent, receipt)
-                .await?;
-        }
-        Ok(())
-    }
-
-    async fn update_intent_from_receipt(
-        &self,
-        intent: &mut OutboundIntent,
-        receipt: &PromptReceipt,
-    ) -> CoreResult<()> {
-        match receipt.outcome {
-            PromptOutcome::Queued => intent.payload.status = OutboundIntentStatus::Queued,
-            PromptOutcome::Running => intent.payload.status = OutboundIntentStatus::Admitted,
-            PromptOutcome::Completed => intent.payload.status = OutboundIntentStatus::Completed,
-            PromptOutcome::Interrupted => intent.payload.status = OutboundIntentStatus::Cancelled,
-            PromptOutcome::Failed => {
-                if receipt.is_partial_failure() {
-                    intent.payload.status = OutboundIntentStatus::FailedPartial;
-                    intent.payload.partial_side_effects = true;
-                    intent.payload.failure_retryable = Some(false);
-                } else {
-                    intent.payload.status = OutboundIntentStatus::FailedUnprocessed;
-                    intent.payload.failure_retryable = receipt.failure_retryable;
+        if !rejected {
+            if let Some(ref r) = valid_receipt {
+                self.sync_intents_for_receipt(&resolved_id, r).await?;
+            } else if completed_no_receipt {
+                if let Some(mut intent) = active_intent {
+                    apply_terminal_to_intent(&mut intent, &state);
+                    self.persist_intent(&intent).await?;
                 }
-                intent.payload.failure_reason = receipt.failure_reason.clone();
             }
-            PromptOutcome::Other(_) => {}
         }
-        intent.updated_at = now_secs();
-        self.persist_intent(intent).await
+        Ok(state)
     }
 }
-
 /// Insert or update an in-progress tool call on a streaming turn.
 pub(crate) fn upsert_tool_call(
     tool_events: &mut Vec<ToolEventView>,

@@ -140,8 +140,13 @@ async fn ws_session_transcript_fallback_loads_history_when_http_unavailable() {
         .connect_with_http(&http_ws, &WsAuth::Token(String::new()))
         .await
         .unwrap();
-    // Point HTTP at closed port 9 so Conduit HTTP fails and WS `session.transcript` is used.
-    let ep = AgentEndpoint::new("gw", "GW", "http://127.0.0.1:9");
+    // Any attempted Conduit request is observable, including failed ones.
+    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ep = AgentEndpoint::new(
+        "gw",
+        "GW",
+        format!("http://{}", probe.local_addr().unwrap()),
+    );
     let http = GatewayHttpClient::new(ep, GatewayCredentials::default()).unwrap();
     engine.state.write().await.gateways.insert(
         "gw".into(),
@@ -178,4 +183,56 @@ async fn ws_session_transcript_fallback_loads_history_when_http_unavailable() {
     assert_eq!(chat.messages[1].text, "world");
     assert_eq!(chat.transcript_cursor.as_deref(), Some("cur-2"));
     assert!(chat.has_more);
+    drop(st);
+    {
+        let mut st = engine.state.write().await;
+        st.open_conversation_id = Some("dm:inst-1:s1".into());
+        st.locked = false;
+        st.direct_chats
+            .get_mut("dm:inst-1:s1")
+            .unwrap()
+            .messages
+            .clear();
+    }
+    let lock = engine.connections.lock().await["gw"].sync_lock.clone();
+    let held = lock.lock().await;
+    let refresh = engine.refresh_open_direct_if_needed();
+    tokio::pin!(refresh);
+    tokio::select! {biased; result=&mut refresh=>panic!("dropped refresh: {result:?}"), ()=tokio::task::yield_now()=>{}}
+    drop(held);
+    tokio::time::timeout(std::time::Duration::from_secs(2), refresh)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        engine.state.read().await.direct_chats["dm:inst-1:s1"]
+            .messages
+            .len(),
+        2
+    );
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(20), probe.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[test]
+fn nested_resume_info_hydrates_identity_without_closing_active_stream() {
+    let mut chat = DirectChatRecord::new("dm:inst:original", "gw", "original", "Old");
+    let snap = json!({"session_id":"live","info":{"stored_session_id":"stored","title":"Restored","model":"model-a","provider":"provider-a","reasoning_effort":"high","running":true}});
+    assert!(!apply_resume_snapshot(&mut chat, &snap));
+    assert_eq!(chat.conversation_id, "dm:inst:original");
+    assert_eq!(chat.session_id, "stored");
+    assert_eq!(chat.runtime_session_id.as_deref(), Some("live"));
+    assert_eq!(chat.title, "Restored");
+    assert_eq!(chat.model.as_deref(), Some("model-a"));
+    assert_eq!(chat.provider.as_deref(), Some("provider-a"));
+    assert_eq!(chat.reasoning_effort.as_deref(), Some("high"));
+    assert!(chat.running);
+    chat.streaming_text = "partial".into();
+    apply_resume_snapshot(&mut chat, &json!({"info":{"model":" ","running":false}}));
+    assert!(chat.running);
+    assert_eq!(chat.streaming_text, "partial");
+    assert_eq!(chat.model.as_deref(), Some("model-a"));
 }

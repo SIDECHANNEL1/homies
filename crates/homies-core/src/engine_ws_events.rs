@@ -14,9 +14,9 @@ use crate::engine_turn_reconcile::{upsert_tool_call, upsert_tool_result};
 use crate::instance_identity::{accepts_stream_from, find_direct_chat_mut, same_backend};
 use crate::state::{AppState, DirectChatRecord};
 use crate::turn_complete::{
-    admit_live_event, append_interim, apply_turn_complete, begin_turn, failure_reason,
-    is_failed_status, is_terminal_status, push_segment_break, seal_open_turn, unix_now,
-    TurnOutcome,
+    admit_live_event, append_interim, apply_turn_complete, begin_turn, completion_error,
+    failure_reason, is_failed_status, is_terminal_status, push_segment_break, seal_open_turn,
+    unix_now, TurnOutcome,
 };
 
 /// Follow-up work an applied event asks of the engine.
@@ -180,10 +180,12 @@ pub(crate) fn apply_gateway_event(
         } => {
             if let Some(chat) = stream_chat_mut(st, gateway_id, &sid) {
                 if let Some(seq) = receipt.event_seq {
+                    if seq > 0 && seq <= chat.last_event_seq {
+                        return fx;
+                    }
                     chat.last_event_seq = chat.last_event_seq.max(seq);
                 }
                 // Every status ends the turn; a failure also says why when it left no text.
-                let failed = error.is_some() || is_failed_status(&status);
                 apply_turn_complete(
                     chat,
                     TurnOutcome {
@@ -191,7 +193,7 @@ pub(crate) fn apply_gateway_event(
                         reasoning,
                         receipt: &receipt,
                         now,
-                        error: failed.then(|| failure_reason(error)),
+                        error: completion_error(&status, error),
                     },
                 );
                 fx.changed = true;

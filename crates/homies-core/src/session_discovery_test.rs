@@ -456,17 +456,22 @@ async fn sync_discovers_mixed_null_optionals_and_stored_row_shapes_with_valid_si
 #[tokio::test]
 async fn non_authority_and_scope_rejecting_gateways_discover_unscoped_null_title_rows() {
     let (na_url, na_log) = spawn_discovery_gateway_with_authority(false, |method, params| {
-        assert_eq!(method, "session.list");
-        assert!(
-            params.get("scope").is_none(),
-            "non-authority session.list must omit scope"
-        );
-        Ok(json!({
-            "sessions": [
-                {"id": "na-null", "title": null, "preview": null, "started_at": null},
-                {"id": "na-valid", "title": "Standalone Sibling", "started_at": 1700000100.0}
-            ]
-        }))
+        match method {
+            "session.list" => {
+                assert!(
+                    params.get("scope").is_none(),
+                    "non-authority session.list must omit scope"
+                );
+                Ok(json!({
+                    "sessions": [
+                        {"id": "na-null", "title": null, "preview": null, "started_at": null},
+                        {"id": "na-valid", "title": "Standalone Sibling", "started_at": 1700000100.0}
+                    ]
+                }))
+            }
+            "session.active_list" => Ok(json!([])),
+            other => panic!("unexpected method {other}"),
+        }
     })
     .await;
     let ep = AgentEndpoint::new("na", "Standalone", &na_url);
@@ -482,7 +487,10 @@ async fn non_authority_and_scope_rejecting_gateways_discover_unscoped_null_title
     assert_eq!(discovered[0].row.title, "");
     assert_eq!(durable_session_id(&discovered[1].row), "na-valid");
     assert_eq!(discovered[1].row.title, "Standalone Sibling");
-    assert_eq!(na_log.lock().unwrap().len(), 1);
+    let calls = na_log.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].0, "session.list");
+    assert_eq!(calls[1].0, "session.active_list");
 }
 
 #[test]

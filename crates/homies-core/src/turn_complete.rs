@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use homies_hermes::TurnReceipt;
 use sha2::{Digest, Sha256};
 
-use crate::dto_views::UnifiedMessage;
+use crate::dto_views::{TurnFailureView, UnifiedMessage};
 use crate::history_parse::row_message_id;
 use crate::message_merge::{
     is_provisional, mark_submission_sent, next_seq, upsert_message, GENERIC_SENDER, LIVE_ID_PREFIX,
@@ -18,7 +18,7 @@ use crate::message_merge::{
 use crate::state::DirectChatRecord;
 
 /// `event_kind` of the row that tells the user why a turn left no reply.
-pub(crate) const TURN_ERROR_KIND: &str = "service";
+pub(crate) const TURN_ERROR_KIND: &str = "turn.failed";
 /// Id marker of that row; a row whose prompt is still provisional carries it after
 /// `LIVE_ID_PREFIX` so it keeps provisional order.
 const TURN_ERROR_MARK: &str = "turn-error:";
@@ -49,6 +49,8 @@ pub(crate) fn is_terminal_status(status: &str) -> bool {
             | "cancelled"
             | "canceled"
             | "interrupted"
+            | "aborted"
+            | "stopped"
     )
 }
 
@@ -74,6 +76,16 @@ pub(crate) fn failure_reason(detail: Option<String>) -> String {
         .map(|d| d.trim().to_string())
         .filter(|d| !d.is_empty())
         .unwrap_or_else(|| UNKNOWN_FAILURE.to_string())
+}
+
+/// An explicit diagnostic on message.complete is an error unless the user stopped the turn.
+/// A run.status detail, by contrast, is only diagnostic when its status indicates failure.
+pub(crate) fn completion_error(status: &str, error: Option<String>) -> Option<String> {
+    if is_interrupted_status(status) {
+        return None;
+    }
+    let error = error.filter(|text| !text.trim().is_empty());
+    (error.is_some() || is_failed_status(status)).then(|| failure_reason(error))
 }
 
 /// A turn began (`message.start`). Returns false for a start that must not reopen the chat:
@@ -222,6 +234,7 @@ fn finish_turn(chat: &mut DirectChatRecord, outcome: TurnOutcome<'_>, unconfirme
 
     confirm_user_row(chat, receipt);
 
+    let tool_count = tools.len() as u32;
     if !final_text.is_empty() || !tools.is_empty() {
         let (id, seq) = match (&receipt.message_id, receipt.assistant_row_id) {
             _ if unconfirmed => {
@@ -277,7 +290,7 @@ fn finish_turn(chat: &mut DirectChatRecord, outcome: TurnOutcome<'_>, unconfirme
     }
     if let Some(notice) = error
         .filter(|_| final_text.is_empty())
-        .and_then(|reason| failure_notice(chat, receipt, &reason, now))
+        .and_then(|reason| failure_notice(chat, receipt, &reason, now, tool_count))
     {
         chat.last_preview = Some(notice.text.clone());
         chat.updated_at = now;
@@ -294,7 +307,8 @@ fn turn_start(messages: &[UnifiedMessage]) -> usize {
 }
 
 fn is_turn_error(msg: &UnifiedMessage) -> bool {
-    msg.event_kind == TURN_ERROR_KIND && msg.id.contains(TURN_ERROR_MARK)
+    matches!(msg.event_kind.as_str(), TURN_ERROR_KIND | "service")
+        && msg.id.contains(TURN_ERROR_MARK)
 }
 
 /// A completion replaces what an earlier seal of the same turn left behind: the partial reply
@@ -330,6 +344,7 @@ fn failure_notice(
     receipt: &TurnReceipt,
     reason: &str,
     now: i64,
+    tool_count: u32,
 ) -> Option<UnifiedMessage> {
     let text = format!("Turn failed: {reason}");
     let start = turn_start(&chat.messages);
@@ -365,6 +380,12 @@ fn failure_notice(
         text,
         timestamp,
         event_kind: TURN_ERROR_KIND.to_string(),
+        failure: Some(TurnFailureView {
+            failure_reason: Some(reason.to_owned()),
+            partial: tool_count > 0,
+            tool_count: (tool_count > 0).then_some(tool_count),
+            ..Default::default()
+        }),
         admission_id: receipt.admission_id.clone(),
         ..UnifiedMessage::default()
     })

@@ -372,3 +372,6 @@ async fn reconnect_resumes_replays_events_since_and_reconciles_receipt() {
         ["session.resume", "session.events.since", "prompt.receipt"]
     );
 }
+
+#[path = "turn_recovery_test.rs"]
+mod recovery;

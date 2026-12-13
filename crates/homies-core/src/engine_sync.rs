@@ -8,7 +8,6 @@ use homies_hermes::{GroupsStateResult, Room, SessionListRow};
 use crate::engine::HomiesEngine;
 use crate::engine_room_sync::{fetch_hosted_rooms_paged, HostedRoomsFetch};
 use crate::error::CoreResult;
-use crate::instance_identity::same_backend;
 use crate::session_discovery::{
     discover_gateway_sessions_with_status, durable_session_id, DiscoveredSession,
     DiscoveryCompleteness,
@@ -287,16 +286,7 @@ impl HomiesEngine {
                 }
             }
             st.recompute_unified_rooms(&fleet);
-            let reconcile_cids: Vec<String> = st
-                .direct_chats
-                .values()
-                .filter(|chat| {
-                    same_backend(&st.gateways, &chat.gateway_id, gateway_id)
-                        && chat.active_admission_id.is_some()
-                        && idle_sids.contains(&chat.session_id)
-                })
-                .map(|chat| chat.conversation_id.clone())
-                .collect();
+            let reconcile_cids = st.idle_admission_conversations(gateway_id, &idle_sids);
             (migrations, reconcile_cids)
         };
         self.persist_key_migrations(&migrations).await?;

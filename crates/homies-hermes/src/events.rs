@@ -323,7 +323,7 @@ fn convert_typed_event(
             text: str_field(&payload, &["text"]).unwrap_or_default(),
             reasoning: str_field(&payload, &["reasoning"]),
             status: str_field(&payload, &["status"]).unwrap_or_else(|| "complete".to_string()),
-            error: str_field(&payload, &["error", "failure_reason"]),
+            error: diagnostic(&payload, &["error", "failure_reason"]),
             receipt: TurnReceipt::from_event(&payload, raw_envelope.as_ref()),
         }),
         "tool.call" | "tool.start" => Ok(GatewayEvent::ToolCall {
@@ -370,7 +370,8 @@ fn convert_typed_event(
             title: str_field(&payload, &["title"]).unwrap_or_default(),
         }),
         "sessions.changed" => Ok(GatewayEvent::SessionsChanged),
-        "run.status" | "run.started" | "run.completed" | "run.failed" | "run.cancelled" => {
+        "run.status" | "run.started" | "run.completed" | "run.failed" | "run.cancelled"
+        | "run.canceled" | "run.interrupted" => {
             let fallback_status = event_type
                 .strip_prefix("run.")
                 .unwrap_or("unknown")
@@ -378,7 +379,7 @@ fn convert_typed_event(
             Ok(GatewayEvent::RunStatus {
                 run_id: str_field(&payload, &["run_id", "id"]).unwrap_or_default(),
                 status: str_field(&payload, &["status"]).unwrap_or(fallback_status),
-                detail: str_field(&payload, &["detail", "error", "message"]),
+                detail: diagnostic(&payload, &["detail", "error", "failure_reason", "message"]),
             })
         }
         "request.cancel" | "approval.cancelled" => Ok(GatewayEvent::RequestCancelled {
@@ -410,6 +411,15 @@ pub fn server_request_to_event(req: RpcRequest) -> GatewayEvent {
         options,
         metadata: params,
     })
+}
+
+// Only diagnostics discard whitespace. Stream deltas must remain byte-for-byte intact.
+fn diagnostic(value: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .filter_map(|key| value.get(*key)?.as_str())
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 fn str_field(value: &Value, keys: &[&str]) -> Option<String> {
