@@ -5,10 +5,7 @@ use std::sync::Arc;
 use homies_hermes::{GatewayEvent, ServerPromptRequest};
 use serde_json::Value;
 
-use crate::direct_waiting::{
-    matches_cancelled_request, server_request_matches_id,
-    server_request_to_waiting_item_for_gateway,
-};
+use crate::direct_waiting::{build_ws_item, matches_cancelled_request, server_request_matches_id};
 use crate::engine::HomiesEngine;
 use crate::engine_turn_reconcile::{upsert_tool_call, upsert_tool_result};
 use crate::instance_identity::{accepts_stream_from, find_direct_chat_mut, same_backend};
@@ -345,16 +342,20 @@ fn ingest_server_request(st: &mut AppState, gateway_id: &str, req: ServerPromptR
         .as_deref()
         .and_then(|s| find_direct_chat_mut(st, gateway_id, s))
         .map(|chat| chat.execution_generation);
+    let (mut item, active) = build_ws_item(gateway_id, gateway_id, &req, exec_gen);
+    st.waiting_items.retain(|w| w.id != item.id);
     if let Some(gw) = st.gateways.get_mut(gateway_id) {
         gw.live_server_requests.retain(|r| r.id != req.id);
-        gw.live_server_requests.push(req.clone());
+        if active {
+            gw.live_server_requests.push(req);
+        }
     }
-    let mut item =
-        server_request_to_waiting_item_for_gateway(gateway_id, gateway_id, &req, exec_gen);
+    if !active {
+        return true;
+    }
     if let Some(cid) = item.conversation_id.take() {
         item.conversation_id = Some(st.resolve_direct_id(&cid));
     }
-    st.waiting_items.retain(|w| w.id != item.id);
     st.waiting_items.push(item);
     true
 }
