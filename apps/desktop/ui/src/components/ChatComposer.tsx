@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { useComposerSubmit } from "../hooks/useComposerSubmit";
 import { useComposerAttachments } from "../state/useComposerAttachments";
 import { useImeGuard } from "../state/useImeGuard";
@@ -8,6 +8,7 @@ import type {
   UnifiedConversationSummary,
   UnifiedMessage,
 } from "../types/core";
+import { getCompositionSessionKey } from "../utils/directCompositionHelpers";
 import { isLoopbackGateway } from "../utils/gateways";
 import { ComposerAttachments, ComposerAttachButton } from "./ComposerAttachments";
 import { ComposerControls } from "./ComposerControls";
@@ -65,7 +66,10 @@ export function ChatComposer({
   const [activeSuggestion, setActiveSuggestion] = useState(0);
   const [popoverDismissed, setPopoverDismissed] = useState(false);
   const ime = useImeGuard();
+  const sessionKey = getCompositionSessionKey(conversation);
+  const prevKeyRef = useRef<string | null>(sessionKey);
   const prevConvId = useRef<string | null>(conversation?.id ?? null);
+  const deferredFocusRef = useRef(false);
   const composerRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const {
@@ -112,9 +116,11 @@ export function ChatComposer({
     },
   });
 
-  useEffect(() => {
-    if (prevConvId.current !== (conversation?.id ?? null)) {
-      prevConvId.current = conversation?.id ?? null;
+  useLayoutEffect(() => {
+    const nextConvId = conversation?.id ?? null;
+    if (prevKeyRef.current !== sessionKey) {
+      prevKeyRef.current = sessionKey;
+      prevConvId.current = nextConvId;
       setText(conversation?.draft_text ?? "");
       setSelectedModel(conversation?.model ?? "");
       setSelectedProvider(conversation?.provider ?? "");
@@ -122,18 +128,40 @@ export function ChatComposer({
       setActiveSuggestion(0);
       setPopoverDismissed(false);
       clearAttachments();
-      if (conversation && !overlayActive) {
-        textareaRef.current?.focus();
+      if (conversation) {
+        if (!overlayActive) {
+          deferredFocusRef.current = false;
+          textareaRef.current?.focus({ preventScroll: true });
+        } else {
+          deferredFocusRef.current = true;
+        }
       }
+      return;
     }
-  }, [conversation, overlayActive]);
+    if (prevConvId.current !== nextConvId) {
+      prevConvId.current = nextConvId;
+      setSelectedModel((cur) => cur || conversation?.model || "");
+      setSelectedProvider((cur) => cur || conversation?.provider || "");
+      setSelectedEffort((cur) => cur || conversation?.reasoning_effort || "");
+      if (conversation && !overlayActive && document.activeElement !== textareaRef.current) {
+        textareaRef.current?.focus({ preventScroll: true });
+      }
+      return;
+    }
+    if (deferredFocusRef.current && conversation && !overlayActive) {
+      deferredFocusRef.current = false;
+      textareaRef.current?.focus({ preventScroll: true });
+    }
+  }, [clearAttachments, conversation, overlayActive, sessionKey]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
-  }, [text]);
+    if (el.scrollHeight > 0) {
+      el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+    }
+  }, [text, conversation?.id]);
 
   const mentionMatch =
     conversation?.kind === "group" ? text.match(/(?:^|\s)@([A-Za-z0-9._-]*)$/) : null;
@@ -243,6 +271,40 @@ export function ChatComposer({
       : `Message ${conversation.title} (/ for commands)...`;
 
   const isDirect = conversation?.kind === "direct";
+  const canSendNow = Boolean(conversation && (text.trim() || attachments.length > 0));
+  const renderActionButtons = (showHint: boolean) => (
+    <div className="composer-inline-actions">
+      {showHint && (
+        <span className="composer-shortcut-hint" aria-hidden="true">
+          ↵ Send
+        </span>
+      )}
+      {conversation?.working && (
+        <button
+          type="button"
+          className="icon-btn"
+          title="Stop active turn"
+          aria-label="Stop"
+          onClick={() => void onStop()}
+        >
+          <IconStop size={14} />
+        </button>
+      )}
+      <button
+        type="button"
+        className={
+          text.trim() || attachments.length > 0
+            ? "icon-btn composer-send-btn ready"
+            : "icon-btn composer-send-btn"
+        }
+        disabled={!canSendNow || submitting}
+        aria-label="Send message"
+        onClick={() => void submitMessage()}
+      >
+        <IconArrowUp size={15} />
+      </button>
+    </div>
+  );
 
   return (
     <div
@@ -258,8 +320,14 @@ export function ChatComposer({
         error={attachmentError}
         disabled={!conversation || submitting || !attachmentsAllowed}
         fileInputRef={fileInputRef}
-        onChange={handleFileChange}
-        onRemove={removeAttachment}
+        onChange={(e) => {
+          resetPendingIntent();
+          handleFileChange(e);
+        }}
+        onRemove={(id) => {
+          resetPendingIntent();
+          removeAttachment(id);
+        }}
       />
       <ComposerStatusBars
         sendError={sendError}
@@ -330,36 +398,7 @@ export function ChatComposer({
           />
         </div>
 
-        {!isDirect && (
-          <div className="composer-inline-actions">
-            {conversation?.working && (
-              <button
-                type="button"
-                className="icon-btn"
-                title="Stop active turn"
-                aria-label="Stop"
-                onClick={() => void onStop()}
-              >
-                <IconStop size={14} />
-              </button>
-            )}
-            <button
-              type="button"
-              className={
-                text.trim() || attachments.length > 0
-                  ? "icon-btn composer-send-btn ready"
-                  : "icon-btn composer-send-btn"
-              }
-              disabled={
-                !conversation || (!text.trim() && attachments.length === 0) || submitting
-              }
-              aria-label="Send message"
-              onClick={() => void submitMessage()}
-            >
-              <IconArrowUp size={15} />
-            </button>
-          </div>
-        )}
+        {!isDirect && renderActionButtons(false)}
       </div>
 
       {attachmentsDisabledReason && conversation && (
@@ -387,37 +426,7 @@ export function ChatComposer({
               void onConfigureSession?.({ reasoningEffort: nextEffort });
             }}
           />
-          <div className="composer-inline-actions">
-            <span className="composer-shortcut-hint" aria-hidden="true">
-              ↵ Send
-            </span>
-            {conversation?.working && (
-              <button
-                type="button"
-                className="icon-btn"
-                title="Stop active turn"
-                aria-label="Stop"
-                onClick={() => void onStop()}
-              >
-                <IconStop size={14} />
-              </button>
-            )}
-            <button
-              type="button"
-              className={
-                text.trim() || attachments.length > 0
-                  ? "icon-btn composer-send-btn ready"
-                  : "icon-btn composer-send-btn"
-              }
-              disabled={
-                !conversation || (!text.trim() && attachments.length === 0) || submitting
-              }
-              aria-label="Send message"
-              onClick={() => void submitMessage()}
-            >
-              <IconArrowUp size={15} />
-            </button>
-          </div>
+          {renderActionButtons(true)}
         </div>
       )}
     </div>

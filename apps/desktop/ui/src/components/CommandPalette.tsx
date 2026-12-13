@@ -16,6 +16,8 @@ interface CommandPaletteProps {
   onClose: () => void;
   onOpenConversation: (conversationId: string) => void;
   onOpenGateways: () => void;
+  onOpenSettings?: () => void;
+  onOpenAppearance?: () => void;
   onOpenNewGroup: () => void;
   onOpenNewChat: () => void;
   onOpenActivity?: () => void;
@@ -42,6 +44,8 @@ export function CommandPalette({
   onClose,
   onOpenConversation,
   onOpenGateways,
+  onOpenSettings,
+  onOpenAppearance,
   onOpenNewGroup,
   onOpenNewChat,
   onOpenActivity,
@@ -76,6 +80,15 @@ export function CommandPalette({
         },
       },
       {
+        id: "act:settings",
+        label: "Open Settings",
+        hint: "⌘,",
+        run: () => {
+          onClose();
+          (onOpenSettings ?? onOpenGateways)();
+        },
+      },
+      {
         id: "act:gateways",
         label: "Manage Gateways & Links",
         hint: `${gateways.filter((g) => g.connected).length}/${gateways.length} connected`,
@@ -84,6 +97,19 @@ export function CommandPalette({
           onOpenGateways();
         },
       },
+      ...(onOpenAppearance
+        ? [
+            {
+              id: "act:appearance",
+              label: "Appearance & Motion Settings",
+              hint: "Themes, Liquid Glass & motion",
+              run: () => {
+                onClose();
+                onOpenAppearance();
+              },
+            },
+          ]
+        : []),
       ...(onOpenActivity
         ? [
             {
@@ -193,6 +219,8 @@ export function CommandPalette({
     onClose,
     onOpenConversation,
     onOpenGateways,
+    onOpenSettings,
+    onOpenAppearance,
     onOpenNewGroup,
     onOpenNewChat,
     onOpenActivity,

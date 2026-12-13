@@ -4,7 +4,9 @@ use homies_hermes::AgentEndpoint;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::dto_views::{AppStateSnapshot, GroupCreationProgress};
+use crate::dto_views::{
+    AppStateSnapshot, GatewaySaveOutcome, GatewayTestResult, GroupCreationProgress,
+};
 
 /// Specification for one bot member when creating a Multiplayer group chat.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +61,30 @@ pub enum CoreCommand {
         display_name: Option<String>,
     },
     AutoImportLocal,
+    UpdateGateway {
+        endpoint: AgentEndpoint,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        secret: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cf_access_client_secret: Option<String>,
+        #[serde(default)]
+        clear_secret: bool,
+        #[serde(default)]
+        clear_cf_access_secret: bool,
+    },
+    SetGatewayEnabled {
+        gateway_id: String,
+        enabled: bool,
+    },
+    TestGateway {
+        endpoint: AgentEndpoint,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        existing_gateway_id: Option<String>,
+        #[serde(default)]
+        secret: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cf_access_client_secret: Option<String>,
+    },
     UpdateGatewaySecret {
         gateway_id: String,
         secret: String,
@@ -319,5 +345,11 @@ pub enum CoreEvent {
         path: String,
         mime: String,
         data_url: String,
+    },
+    GatewayTested {
+        result: GatewayTestResult,
+    },
+    GatewaySaved {
+        outcome: GatewaySaveOutcome,
     },
 }

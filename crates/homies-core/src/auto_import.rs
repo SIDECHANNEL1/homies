@@ -10,7 +10,8 @@ use homies_hermes::{probe_gateway_health, AgentEndpoint, GatewayAuthMode};
 use crate::auto_import_parsers::{ensure_unique_id, is_loopback_http_url, normalize_url_key};
 pub use crate::auto_import_parsers::{parse_conduit_connection_json, parse_dotenv_map};
 use crate::dto::CoreEvent;
-use crate::engine::{gateway_secret_account, HomiesEngine};
+use crate::engine::{gateway_cf_secret_account, gateway_secret_account, HomiesEngine};
+use crate::engine_gateways::is_loopback_url;
 use crate::error::CoreResult;
 use crate::state::GatewayRuntimeState;
 
@@ -191,6 +192,7 @@ impl HomiesEngine {
             candidates.extend(parse_conduit_connection_json(conn_json));
         }
 
+        let _command = self.gateway_commands.lock().await;
         let mut existing_urls: HashSet<String> = HashSet::new();
         let mut existing_ids: HashSet<String> = HashSet::new();
         {
@@ -202,7 +204,7 @@ impl HomiesEngine {
         }
 
         let mut summary = AutoImportSummary::default();
-        let mut connect_ids = Vec::new();
+        let mut first_error = None;
 
         for mut cand in candidates {
             let url_key = normalize_url_key(&cand.endpoint.base_http_url);
@@ -211,56 +213,57 @@ impl HomiesEngine {
                 continue;
             }
 
-            let unique_id = ensure_unique_id(&cand.endpoint.id, &mut existing_ids);
-            cand.endpoint.id = unique_id.clone();
-
-            if let Some(sec) = cand
-                .secret
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                self.keystore
-                    .set_secret(&gateway_secret_account(&unique_id), sec)?;
-            }
-
-            self.store
-                .lock()
-                .expect("store lock")
-                .save_agent_endpoint(&cand.endpoint)?;
-            self.fleet
-                .lock()
-                .expect("fleet lock")
-                .upsert(cand.endpoint.clone())?;
-
-            {
-                let mut st = self.state.write().await;
-                let rt =
-                    st.gateways
-                        .entry(unique_id.clone())
-                        .or_insert_with(|| GatewayRuntimeState {
-                            endpoint_id: unique_id.clone(),
-                            ..Default::default()
-                        });
-                if cand.needs_credentials {
-                    rt.last_error = Some(CONDUIT_SECRETS_NOTICE.to_string());
+            // Do not attach an orphaned credential to a newly discovered destination.
+            let unique_id = loop {
+                let id = ensure_unique_id(&cand.endpoint.id, &mut existing_ids);
+                if self
+                    .read_stored_secret(&gateway_secret_account(&id))?
+                    .is_none()
+                    && self
+                        .read_stored_secret(&gateway_cf_secret_account(&id))?
+                        .is_none()
+                {
+                    break id;
                 }
-            }
-
-            summary.imported += 1;
-            if cand.needs_credentials {
-                summary.awaiting_credentials += 1;
-            } else if cand.endpoint.enabled {
-                connect_ids.push(unique_id);
-            }
-        }
-
-        for id in connect_ids {
-            if self.connect_gateway(&id).await.is_ok() {
+            };
+            cand.endpoint.id = unique_id.clone();
+            if !cand.needs_credentials {
+                let secret = cand.secret.as_deref().unwrap_or_default();
+                if let Err(err) = self.register_gateway(cand.endpoint, secret, None).await {
+                    first_error.get_or_insert(err);
+                    continue;
+                }
                 summary.connected += 1;
+            } else {
+                // Encrypted Conduit credentials are unavailable until the user signs in.
+                cand.endpoint.enabled = false;
+                self.store
+                    .lock()
+                    .expect("store lock")
+                    .save_agent_endpoint(&cand.endpoint)?;
+                self.fleet
+                    .lock()
+                    .expect("fleet lock")
+                    .add(cand.endpoint.clone())?;
+                self.state.write().await.gateways.insert(
+                    unique_id.clone(),
+                    GatewayRuntimeState {
+                        endpoint_id: unique_id,
+                        loopback: is_loopback_url(&cand.endpoint.base_http_url),
+                        awaiting_import_credentials: true,
+                        last_error: Some(CONDUIT_SECRETS_NOTICE.to_string()),
+                        ..Default::default()
+                    },
+                );
+                summary.awaiting_credentials += 1;
             }
+            summary.imported += 1;
         }
 
+        if let Some(err) = first_error {
+            self.emit_state().await;
+            return Err(err);
+        }
         if summary.imported > 0 || summary.skipped_existing == 0 {
             self.emit_state().await;
             let message = if summary.imported > 0 {

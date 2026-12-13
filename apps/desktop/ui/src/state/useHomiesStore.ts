@@ -1,19 +1,45 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { SetStateAction } from "react";
 import { useConduitCalls } from "../hooks/useConduitCalls";
+import { useDirectComposition } from "../hooks/useDirectComposition";
 import { createCoreBridge, type CoreBridge } from "../ipc/bridge";
 import type {
   AppStateSnapshot,
   CoreCommand,
   CoreEvent,
+  DirtyBoxTab,
+  GatewaySaveOutcome,
+  GatewayTestResult,
   InspectorTab,
   ScopeFilter,
+  SettingsSection,
   UnifiedMessage,
 } from "../types/core";
+
+const SIDEBAR_TAB_KEY = "homies-sidebar-tab";
+
+function readSidebarTab(): DirtyBoxTab {
+  try {
+    return window.localStorage.getItem(SIDEBAR_TAB_KEY) === "homies" ? "homies" : "chats";
+  } catch {
+    return "chats";
+  }
+}
 
 export function useHomiesStore(providedBridge?: CoreBridge) {
   const bridge = useMemo(() => providedBridge ?? createCoreBridge(), [providedBridge]);
   const [snapshot, setSnapshot] = useState<AppStateSnapshot | null>(null);
-  const [scopeFilter, setScopeFilter] = useState<ScopeFilter>("all");
+  const latestSnapshotRef = useRef<AppStateSnapshot | null>(null);
+  const [scopeFilter, setScopeFilterState] = useState<ScopeFilter>("dirty_box");
+  const [dirtyBoxTab, setTab] = useState<DirtyBoxTab>(readSidebarTab);
+  const setDirtyBoxTab = useCallback((tab: DirtyBoxTab) => {
+    setTab(tab);
+    try {
+      window.localStorage.setItem(SIDEBAR_TAB_KEY, tab);
+    } catch {
+      // Keep the current window usable when storage is unavailable.
+    }
+  }, []);
   const [gatewayFilterId, setGatewayFilterId] = useState<string | null>(null);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("overview");
@@ -22,9 +48,16 @@ export function useHomiesStore(providedBridge?: CoreBridge) {
     profile: string;
   } | null>(null);
   const [reasoningExpandedById, setReasoningExpandedById] = useState<Record<string, boolean>>({});
-  const [gatewayManagerOpen, setGatewayManagerOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>("gateways");
+  const [lastGatewayTest, setLastGatewayTest] = useState<GatewayTestResult | null>(null);
+  const [lastGatewaySave, setLastGatewaySave] = useState<GatewaySaveOutcome | null>(null);
   const [newGroupOpen, setNewGroupOpen] = useState(false);
-  const [newChatOpen, setNewChatOpen] = useState(false);
+  const [newChatOpen, setNewChatOpenState] = useState(false);
+  const [newChatInitialGatewayId, setNewChatInitialGatewayId] = useState<string | undefined>(
+    undefined,
+  );
+  const [newChatNotice, setNewChatNotice] = useState<string | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [replyTarget, setReplyTarget] = useState<UnifiedMessage | null>(null);
@@ -35,7 +68,35 @@ export function useHomiesStore(providedBridge?: CoreBridge) {
     tail: unknown;
   } | null>(null);
 
-  const dispatch = useCallback(
+  const setScopeFilter = useCallback((next: ScopeFilter) => {
+    setScopeFilterState(next);
+    setGatewayFilterId(null);
+  }, []);
+
+  const setNewChatOpen = useCallback((action: SetStateAction<boolean>) => {
+    setNewChatOpenState((prev) => {
+      const next = typeof action === "function" ? action(prev) : action;
+      if (!next) {
+        setNewChatInitialGatewayId(undefined);
+        setNewChatNotice(null);
+      } else if (!prev) {
+        setNewChatInitialGatewayId(undefined);
+        setNewChatNotice(null);
+      }
+      return next;
+    });
+  }, []);
+
+  const openManualNewChat = useCallback(
+    (opts?: { initialGatewayId?: string; notice?: string | null }) => {
+      setNewChatInitialGatewayId(opts?.initialGatewayId);
+      setNewChatNotice(opts?.notice ?? null);
+      setNewChatOpenState(true);
+    },
+    [],
+  );
+
+  const rawDispatch = useCallback(
     async (command: CoreCommand): Promise<void> => {
       try {
         await bridge.dispatch(command);
@@ -50,7 +111,7 @@ export function useHomiesStore(providedBridge?: CoreBridge) {
     [bridge],
   );
 
-  const dispatchStrict = useCallback(
+  const rawDispatchStrict = useCallback(
     async (command: CoreCommand): Promise<void> => {
       try {
         await bridge.dispatch(command);
@@ -64,7 +125,33 @@ export function useHomiesStore(providedBridge?: CoreBridge) {
     [bridge],
   );
 
-  const calls = useConduitCalls({ snapshot, dispatch });
+  const dispatchLocal = useCallback(
+    async (command: CoreCommand): Promise<void> => {
+      await bridge.dispatch(command);
+    },
+    [bridge],
+  );
+
+  const openSettings = useCallback((section?: SettingsSection) => {
+    if (section) {
+      setSettingsSection(section);
+    }
+    setSettingsOpen(true);
+  }, []);
+
+  const composition = useDirectComposition({
+    bridge,
+    snapshot,
+    setSnapshot,
+    latestSnapshotRef,
+    rawDispatch,
+    rawDispatchStrict,
+    setReplyTarget,
+    setBannerError,
+    openManualNewChat,
+  });
+
+  const calls = useConduitCalls({ snapshot, dispatch: composition.dispatch });
   const callEventHandlerRef = useRef(calls.handleCallEvent);
   callEventHandlerRef.current = calls.handleCallEvent;
 
@@ -74,10 +161,15 @@ export function useHomiesStore(providedBridge?: CoreBridge) {
       if (!mounted) return;
       switch (ev.event) {
         case "state_updated":
+          latestSnapshotRef.current = ev.snapshot;
           setSnapshot(ev.snapshot);
           break;
         case "group_creation_updated":
-          setSnapshot((prev) => (prev ? { ...prev, group_creation: ev.progress } : prev));
+          setSnapshot((prev) => {
+            const next = prev ? { ...prev, group_creation: ev.progress } : prev;
+            latestSnapshotRef.current = next;
+            return next;
+          });
           break;
         case "subagent_tail_received":
           setSubagentTail({
@@ -91,6 +183,12 @@ export function useHomiesStore(providedBridge?: CoreBridge) {
             setBannerError(ev.message);
           }
           break;
+        case "gateway_tested":
+          setLastGatewayTest(ev.result);
+          break;
+        case "gateway_saved":
+          setLastGatewaySave(ev.outcome);
+          break;
         case "call_rings_received":
         case "call_state_changed":
           callEventHandlerRef.current(ev);
@@ -101,7 +199,10 @@ export function useHomiesStore(providedBridge?: CoreBridge) {
     void bridge
       .getSnapshot()
       .then((snap) => {
-        if (mounted) setSnapshot(snap);
+        if (mounted) {
+          latestSnapshotRef.current = snap;
+          setSnapshot(snap);
+        }
       })
       .catch((err) => {
         if (mounted) setBannerError(err instanceof Error ? err.message : String(err));
@@ -172,6 +273,8 @@ export function useHomiesStore(providedBridge?: CoreBridge) {
     snapshot,
     scopeFilter,
     setScopeFilter,
+    dirtyBoxTab,
+    setDirtyBoxTab,
     gatewayFilterId,
     setGatewayFilterId,
     inspectorOpen,
@@ -194,12 +297,24 @@ export function useHomiesStore(providedBridge?: CoreBridge) {
     endActiveCall: calls.endActiveCall,
     toggleCallMute: calls.toggleCallMute,
     toggleCallSpeaker: calls.toggleCallSpeaker,
-    gatewayManagerOpen,
-    setGatewayManagerOpen,
+    settingsOpen,
+    setSettingsOpen,
+    settingsSection,
+    setSettingsSection,
+    openSettings,
+    gatewayManagerOpen: settingsOpen,
+    setGatewayManagerOpen: setSettingsOpen,
+    lastGatewayTest,
+    clearGatewayTest: () => setLastGatewayTest(null),
+    lastGatewaySave,
+    clearGatewaySave: () => setLastGatewaySave(null),
     newGroupOpen,
     setNewGroupOpen,
     newChatOpen,
     setNewChatOpen,
+    newChatInitialGatewayId,
+    newChatNotice,
+    openManualNewChat,
     paletteOpen,
     setPaletteOpen,
     searchOpen,
@@ -213,7 +328,15 @@ export function useHomiesStore(providedBridge?: CoreBridge) {
     openCallWindow,
     setWindowAlwaysOnTop,
     focusMainWindow,
-    dispatch,
-    dispatchStrict,
+    pendingComposition: composition.pendingComposition,
+    isPendingComposition: composition.isPendingComposition,
+    createdWindowConvId: composition.createdWindowConvId,
+    resetCreatedWindowConvId: composition.resetCreatedWindowConvId,
+    decorateOpenConversation: composition.decorateOpenConversation,
+    startShortcutNewChat: composition.startShortcutNewChat,
+    startContactDirectChat: composition.startContactDirectChat,
+    dispatch: composition.dispatch,
+    dispatchStrict: composition.dispatchStrict,
+    dispatchLocal,
   };
 }

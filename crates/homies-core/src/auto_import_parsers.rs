@@ -205,13 +205,14 @@ pub(crate) fn ensure_unique_id(base: &str, existing: &mut HashSet<String>) -> St
     if existing.insert(base.to_string()) {
         return base.to_string();
     }
-    for idx in 2..=100 {
+    let mut idx = 2usize;
+    loop {
         let candidate = format!("{base}-{idx}");
         if existing.insert(candidate.clone()) {
             return candidate;
         }
+        idx += 1;
     }
-    format!("{base}-{}", existing.len() + 1)
 }
 
 pub(crate) fn normalize_url_key(url: &str) -> String {

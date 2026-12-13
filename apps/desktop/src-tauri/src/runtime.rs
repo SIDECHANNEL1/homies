@@ -131,6 +131,12 @@ impl EngineRuntime {
         self.engine.dispatch(command).await
     }
 
+    pub async fn resolve_session_create(&self, intent_id: &str) -> CoreResult<Option<String>> {
+        self.engine
+            .resolve_completed_session_create(intent_id)
+            .await
+    }
+
     pub async fn read_identity_file(
         &self,
         gateway_id: &str,

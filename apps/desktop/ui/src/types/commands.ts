@@ -3,6 +3,8 @@ import type {
   AgentEndpoint,
   AppStateSnapshot,
   AttachmentInput,
+  GatewaySaveOutcome,
+  GatewayTestResult,
   GroupCreationProgress,
   GroupMemberSpec,
 } from "./core";
@@ -24,6 +26,26 @@ export type CoreCommand =
       display_name?: string;
     }
   | { command: "auto_import_local" }
+  | {
+      command: "update_gateway";
+      endpoint: AgentEndpoint;
+      secret?: string;
+      cf_access_client_secret?: string;
+      clear_secret?: boolean;
+      clear_cf_access_secret?: boolean;
+    }
+  | {
+      command: "set_gateway_enabled";
+      gateway_id: string;
+      enabled: boolean;
+    }
+  | {
+      command: "test_gateway";
+      endpoint: AgentEndpoint;
+      existing_gateway_id?: string;
+      secret: string;
+      cf_access_client_secret?: string;
+    }
   | {
       command: "update_gateway_secret";
       gateway_id: string;
@@ -160,4 +182,7 @@ export type CoreEvent =
       now: number;
       paired: boolean;
     }
-  | { event: "call_state_changed"; gateway_id: string; call_id: string; state: string };
+  | { event: "call_state_changed"; gateway_id: string; call_id: string; state: string }
+  | { event: "attachment_read"; path: string; mime: string; data_url: string }
+  | { event: "gateway_tested"; result: GatewayTestResult }
+  | { event: "gateway_saved"; outcome: GatewaySaveOutcome };

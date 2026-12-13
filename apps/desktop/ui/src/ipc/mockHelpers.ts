@@ -8,45 +8,55 @@ import type {
   UnifiedMessage,
 } from "../types/core";
 
-export function createRegisteredGateway(endpoint: AgentEndpoint): GatewayView {
+export function createRegisteredGateway(
+  endpoint: AgentEndpoint,
+  hasStoredSecret = false,
+  hasCfAccessSecret = false,
+): GatewayView {
+  const live = endpoint.enabled;
   return {
     gateway_id: endpoint.id,
     display_name: endpoint.display_name,
     base_http_url: endpoint.base_http_url,
+    default_profile: endpoint.profile ?? null,
     auth_mode: endpoint.auth_mode,
     username: endpoint.username ?? null,
     role_tag: endpoint.role_tag ?? null,
     accent_color: endpoint.accent_color ?? "#3390EC",
     cf_access_client_id: endpoint.cf_access_client_id ?? null,
+    has_stored_secret: hasStoredSecret,
+    has_cf_access_secret: hasCfAccessSecret,
     enabled: endpoint.enabled,
-    connected: endpoint.enabled,
+    connected: live,
     connecting: false,
-    server_version: "0.24.0",
-    authenticated_user: endpoint.username ?? "local",
-    conduit_plugin_available: true,
-    rooms_supported: true,
-    rooms_setup_ready: true,
-    identity_words: ["north", "oak", "pine", "quartz"],
-    profiles: [{ name: "default", display_name: endpoint.display_name, active: true }],
-    seatable_profiles: ["default"],
+    server_version: live ? "0.24.0" : null,
+    authenticated_user: live ? (endpoint.username ?? "local") : null,
+    conduit_plugin_available: live,
+    rooms_supported: live,
+    rooms_setup_ready: live,
+    identity_words: live ? ["north", "oak", "pine", "quartz"] : [],
+    profiles: live ? [{ name: "default", display_name: endpoint.display_name, active: true }] : [],
+    seatable_profiles: live ? ["default"] : [],
     links: [],
     direct_chat_count: 0,
     group_count: 0,
     waiting_count: 0,
+    last_error: null,
   };
 }
 
-export function createImportedYumekoGateway(): GatewayView {
+export function createImportedWillowGateway(): GatewayView {
   return {
-    gateway_id: "yumeko",
-    display_name: "Yumeko",
-    base_http_url: "https://yumeko.haunted.fail",
+    gateway_id: "willow",
+    display_name: "Willow",
+    base_http_url: "https://gateway.example",
     auth_mode: "password",
-    username: "vvx",
+    username: "operator",
     role_tag: "Conduit.app",
     accent_color: "#3390EC",
     cf_access_client_id: null,
     enabled: false,
+    awaitingImportCredentials: true,
     connected: false,
     connecting: false,
     server_version: null,
@@ -211,15 +221,33 @@ export function createMockDirectSummary(
 ): UnifiedConversationSummary {
   const id = `dm:${cmd.gateway_id}:sess-${seq}`;
   const gw = gateways.find((g) => g.gateway_id === cmd.gateway_id);
+  const profileName =
+    cmd.profile?.trim() ||
+    gw?.profiles.find((p) => p.active)?.name ||
+    gw?.profiles[0]?.name ||
+    "default";
+  const profileInfo = gw?.profiles.find((p) => p.name === profileName);
+  const resolvedModel =
+    cmd.model?.trim() || profileInfo?.model || gw?.current_model || null;
+  const resolvedProvider =
+    (resolvedModel &&
+      gw?.model_providers?.find((gp) => gp.models.includes(resolvedModel))?.slug) ||
+    gw?.current_provider ||
+    null;
+  const defaultTitle =
+    profileInfo?.display_name?.trim() ||
+    `${gw?.display_name ?? cmd.gateway_id} Chat`;
+
   return {
     id,
     kind: "direct",
-    title: cmd.title?.trim() || `${gw?.display_name ?? cmd.gateway_id} Chat`,
+    title: cmd.title?.trim() || defaultTitle,
     gateway_id: cmd.gateway_id,
     gateway_labels: [gw?.display_name ?? cmd.gateway_id],
     participating_gateway_ids: [cmd.gateway_id],
-    profile: cmd.profile ?? "default",
-    model: cmd.model ?? null,
+    profile: profileName,
+    model: resolvedModel,
+    provider: resolvedProvider,
     reasoning_effort: cmd.reasoning_effort ?? null,
     session_id: `sess-${seq}`,
     is_own_fleet: true,
@@ -291,7 +319,7 @@ export function createDefaultCallRing(
     snapshot.conversations.find((c) => (gatewayId ? c.gateway_id === gatewayId : c.kind === "direct")) ??
     snapshot.conversations[0];
   const resolvedGwId =
-    overrides?.gateway_id ?? gatewayId ?? preferredConv?.gateway_id ?? snapshot.gateways[0]?.gateway_id ?? "m1n1";
+    overrides?.gateway_id ?? gatewayId ?? preferredConv?.gateway_id ?? snapshot.gateways[0]?.gateway_id ?? "atlas";
   const now = Math.floor(Date.now() / 1000);
   const sessionId = overrides?.session_id ?? preferredConv?.session_id ?? "sess-main";
 

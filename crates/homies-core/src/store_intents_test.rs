@@ -26,7 +26,7 @@ fn sample_intent(
             admission_id: None,
             text: "secret confidential prompt".to_string(),
             thread_id: None,
-            profile: Some("yumeko".to_string()),
+            profile: Some("willow".to_string()),
             model: None,
             reasoning_effort: None,
             attachments: Vec::new(),
@@ -199,4 +199,117 @@ fn rekey_intents_updates_conversation_id_and_aad() {
     assert_eq!(rekeyed.payload.text, "secret confidential prompt");
     let untouched = store.load_intent("int-stay").unwrap().unwrap();
     assert_eq!(untouched.conversation_id, "dm:inst:other");
+}
+
+#[tokio::test]
+async fn resolve_completed_session_create_validates_kind_status_aliases_and_lock() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("index.sqlite3");
+    let key = MasterKey::generate();
+    let store = LocalIndexStore::open_at(&db_path, key.clone()).unwrap();
+
+    for (id, kind, conv, status) in [
+        (
+            "create-done",
+            OutboundIntentKind::SessionCreate,
+            "dm:inst:s-created",
+            OutboundIntentStatus::Completed,
+        ),
+        (
+            "create-aliased",
+            OutboundIntentKind::SessionCreate,
+            "dm:gw-1:rt-staged",
+            OutboundIntentStatus::Completed,
+        ),
+        (
+            "create-submitting",
+            OutboundIntentKind::SessionCreate,
+            "pending:create:gw-1",
+            OutboundIntentStatus::Submitting,
+        ),
+        (
+            "create-failed",
+            OutboundIntentKind::SessionCreate,
+            "dm:inst:s-never",
+            OutboundIntentStatus::FailedPreAdmission,
+        ),
+        (
+            "create-room-bad",
+            OutboundIntentKind::SessionCreate,
+            "room:r1",
+            OutboundIntentStatus::Completed,
+        ),
+        (
+            "send-done",
+            OutboundIntentKind::DirectSend,
+            "dm:inst:s-existing",
+            OutboundIntentStatus::Completed,
+        ),
+        (
+            "group-done",
+            OutboundIntentKind::GroupSend,
+            "room:r1",
+            OutboundIntentStatus::Completed,
+        ),
+    ] {
+        store
+            .save_intent(&sample_intent(id, kind, conv, status, 500))
+            .unwrap();
+    }
+
+    let engine = HomiesEngine::new(Arc::new(MemoryKeyStore::new()), store, key).unwrap();
+    engine
+        .state
+        .write()
+        .await
+        .direct_aliases
+        .insert("dm:gw-1:rt-staged".into(), "dm:inst:durable-77".into());
+
+    assert_eq!(
+        engine
+            .resolve_completed_session_create("create-done")
+            .await
+            .unwrap(),
+        Some("dm:inst:s-created".to_string())
+    );
+    assert_eq!(
+        engine
+            .resolve_completed_session_create("  create-aliased  ")
+            .await
+            .unwrap(),
+        Some("dm:inst:durable-77".to_string())
+    );
+
+    for rejected in [
+        "",
+        "   ",
+        "unknown-intent",
+        "create-submitting",
+        "create-failed",
+        "create-room-bad",
+        "send-done",
+        "group-done",
+    ] {
+        assert_eq!(
+            engine
+                .resolve_completed_session_create(rejected)
+                .await
+                .unwrap(),
+            None,
+            "expected None for '{rejected}'"
+        );
+    }
+
+    engine.state.write().await.locked = true;
+    let locked_res = engine.resolve_completed_session_create("create-done").await;
+    assert!(matches!(locked_res, Err(CoreError::Locked(_))));
+
+    engine.state.write().await.locked = false;
+    assert_eq!(
+        engine
+            .resolve_completed_session_create("create-done")
+            .await
+            .unwrap(),
+        Some("dm:inst:s-created".to_string())
+    );
 }

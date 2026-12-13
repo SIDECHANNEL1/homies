@@ -102,7 +102,7 @@ export function ChatTimeline({
   const stickToBottomRef = useRef(true);
   const loadingOlderRef = useRef(false);
   const pendingAnchorRef = useRef<{
-    scrollHeight: number;
+    contentHeight: number;
     scrollTop: number;
     firstId: string | null;
   } | null>(null);
@@ -118,32 +118,47 @@ export function ChatTimeline({
       : messages;
 
   const firstMsgId = visibleMessages[0]?.id ?? null;
+  const lastMsgId = visibleMessages[visibleMessages.length - 1]?.id ?? null;
+  const convId = conversation?.id ?? null;
+  const { chromeRef, chromeHeight } = useChromeHeight<HTMLDivElement>();
+  const { chromeRef: composerDockRef, chromeHeight: composerHeight } =
+    useChromeHeight<HTMLDivElement>();
+  const composerInset = composerHeight || 84;
 
-  useEffect(() => {
-    if (prevConvIdRef.current !== (conversation?.id ?? null)) {
-      prevConvIdRef.current = conversation?.id ?? null;
+  const convWaiting = conversation
+    ? waitingItems.filter(
+        (w) =>
+          w.conversation_id === conversation.id ||
+          (conversation.room_id && w.room_id === conversation.room_id),
+      )
+    : [];
+
+  useLayoutEffect(() => {
+    if (prevConvIdRef.current !== convId) {
+      prevConvIdRef.current = convId;
       stickToBottomRef.current = true;
       loadingOlderRef.current = false;
       pendingAnchorRef.current = null;
       setLoadingOlder(false);
     }
-  }, [conversation?.id]);
-
-  useLayoutEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
 
     const anchor = pendingAnchorRef.current;
     if (anchor && firstMsgId !== anchor.firstId) {
-      const delta = el.scrollHeight - anchor.scrollHeight;
-      el.scrollTop = anchor.scrollTop + Math.max(0, delta);
+      // A resized composer changes bottom padding, not the position of older rows.
+      const prepended = el.scrollHeight - composerInset - anchor.contentHeight;
+      el.scrollTop = anchor.scrollTop + Math.max(0, prepended);
       pendingAnchorRef.current = null;
       loadingOlderRef.current = false;
       setLoadingOlder(false);
     } else if (stickToBottomRef.current) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [conversation?.id, visibleMessages.length, firstMsgId, streamingText, streamingThinking, toolEvents.length]);
+  }, [
+    convId, visibleMessages.length, firstMsgId, lastMsgId, streamingText,
+    streamingThinking, toolEvents.length, convWaiting.length, chromeHeight, composerInset,
+  ]);
 
   useEffect(() => {
     if (!hasMoreHistory && loadingOlderRef.current) {
@@ -168,7 +183,7 @@ export function ChatTimeline({
       loadingOlderRef.current = true;
       setLoadingOlder(true);
       pendingAnchorRef.current = {
-        scrollHeight: el.scrollHeight,
+        contentHeight: el.scrollHeight - composerInset,
         scrollTop: el.scrollTop,
         firstId: firstMsgId,
       };
@@ -197,18 +212,13 @@ export function ChatTimeline({
     return localReasoningState[id] ?? defaultOpen;
   };
 
-  const convWaiting = conversation
-    ? waitingItems.filter(
-        (w) =>
-          w.conversation_id === conversation.id ||
-          (conversation.room_id && w.room_id === conversation.room_id),
-      )
-    : [];
-
   const streamReasoningKey = `stream:${conversation?.id ?? "none"}`;
-  const { chromeRef, chromeHeight } = useChromeHeight<HTMLDivElement>();
   const gwLabel = resolveTimelineGatewayLabel(conversation, gateways);
   const rowActions = createTimelineRowActions(conversation, dispatchStrict);
+  const stageStyle = {
+    ...(chromeHeight > 0 ? { "--timeline-chrome-height": `${chromeHeight}px` } : {}),
+    "--timeline-composer-height": `${composerInset}px`,
+  } as CSSProperties;
 
   return (
     <section
@@ -218,7 +228,7 @@ export function ChatTimeline({
       data-glass-island="stage"
       data-glass-layer="1"
       data-glass-variant="stage"
-      style={{ "--timeline-chrome-height": `${chromeHeight}px` } as CSSProperties}
+      style={stageStyle}
     >
       <div className="timeline-chrome" ref={chromeRef}>
         <TimelineHeader
@@ -293,7 +303,7 @@ export function ChatTimeline({
         onScroll={handleScroll}
       >
         <div className="timeline-messages-inner">
-          {loadingOlder && hasMoreHistory && conversation && (
+          {loadingOlder && hasMoreHistory && conversation && pendingAnchorRef.current?.firstId === firstMsgId && (
             <button
               type="button"
               className="btn load-older-btn"
@@ -353,73 +363,79 @@ export function ChatTimeline({
         </div>
       </div>
 
-      <ThinkingBubbles
-        active={Boolean(
-          conversation?.working ||
-            conversation?.blocked ||
-            (conversation?.waiting_count ?? 0) > 0,
-        )}
-        label={
-          conversation?.blocked
-            ? "Waiting for approval"
-            : (conversation?.waiting_count ?? 0) > 0
-              ? "Waiting for you"
-              : conversation?.live_status_label || "Thinking..."
-        }
-      />
+      <div
+        className="timeline-composer-dock"
+        data-testid="timeline-composer-dock"
+        ref={composerDockRef}
+      >
+        <ThinkingBubbles
+          active={Boolean(
+            conversation?.working ||
+              conversation?.blocked ||
+              (conversation?.waiting_count ?? 0) > 0,
+          )}
+          label={
+            conversation?.blocked
+              ? "Waiting for approval"
+              : (conversation?.waiting_count ?? 0) > 0
+                ? "Waiting for you"
+                : conversation?.live_status_label || "Thinking..."
+          }
+        />
 
-      <ChatComposer
-        conversation={conversation}
-        gateways={gateways}
-        replyTarget={replyTarget}
-        overlayActive={searchOpen || paletteOpen || modalOpen}
-        onClearReply={() => onSetReplyTarget(null)}
-        onConfigureSession={async ({ model, provider, reasoningEffort }) => {
-          if (!conversation || conversation.kind !== "direct") return;
-          await onDispatch({
-            command: "set_session_config",
-            conversation_id: conversation.id,
-            model,
-            provider,
-            reasoning_effort: reasoningEffort,
-          });
-        }}
-        onSend={async (text, threadId, model, reasoningEffort, attachments, intentId) => {
-          if (!conversation) return;
-          await dispatchStrict({
-            command: "send_message",
-            conversation_id: conversation.id,
-            text,
-            thread_id: threadId,
-            model,
-            reasoning_effort: reasoningEffort,
-            attachments: attachments?.map((item) => ({
-              name: item.name,
-              mime: item.mime,
-              data_base64: item.dataBase64,
-            })),
-            intent_id: intentId,
-          });
-        }}
-        onStop={async () => {
-          if (!conversation) return;
-          await onDispatch({
-            command: "stop_conversation",
-            conversation_id: conversation.id,
-          });
-        }}
-        onReconnectGateway={async (gatewayId) => {
-          await onDispatch({ command: "connect_gateway", gateway_id: gatewayId });
-        }}
-        onDraftChange={(draft) => {
-          if (!conversation) return;
-          void onDispatch({
-            command: "set_conversation_draft",
-            conversation_id: conversation.id,
-            text: draft,
-          });
-        }}
-      />
+        <ChatComposer
+          conversation={conversation}
+          gateways={gateways}
+          replyTarget={replyTarget}
+          overlayActive={searchOpen || paletteOpen || modalOpen}
+          onClearReply={() => onSetReplyTarget(null)}
+          onConfigureSession={async ({ model, provider, reasoningEffort }) => {
+            if (!conversation || conversation.kind !== "direct") return;
+            await onDispatch({
+              command: "set_session_config",
+              conversation_id: conversation.id,
+              model,
+              provider,
+              reasoning_effort: reasoningEffort,
+            });
+          }}
+          onSend={async (text, threadId, model, reasoningEffort, attachments, intentId) => {
+            if (!conversation) return;
+            await dispatchStrict({
+              command: "send_message",
+              conversation_id: conversation.id,
+              text,
+              thread_id: threadId,
+              model,
+              reasoning_effort: reasoningEffort,
+              attachments: attachments?.map((item) => ({
+                name: item.name,
+                mime: item.mime,
+                data_base64: item.dataBase64,
+              })),
+              intent_id: intentId,
+            });
+          }}
+          onStop={async () => {
+            if (!conversation) return;
+            await onDispatch({
+              command: "stop_conversation",
+              conversation_id: conversation.id,
+            });
+          }}
+          onReconnectGateway={async (gatewayId) => {
+            await onDispatch({ command: "connect_gateway", gateway_id: gatewayId });
+          }}
+          onDraftChange={(draft) => {
+            if (!conversation) return;
+            void onDispatch({
+              command: "set_conversation_draft",
+              conversation_id: conversation.id,
+              text: draft,
+            });
+          }}
+        />
+      </div>
     </section>
   );
 }

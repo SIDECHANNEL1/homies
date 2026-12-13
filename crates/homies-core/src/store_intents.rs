@@ -282,6 +282,43 @@ fn intent_aad(intent_id: &str, kind: &str, conversation_id: &str) -> Vec<u8> {
     format!("homies:index:v1:outbound_intents:{intent_id}:{kind}:{conversation_id}").into_bytes()
 }
 
+pub(crate) fn ensure_unlocked_intent_lookup(locked: bool) -> CoreResult<()> {
+    if locked {
+        return Err(CoreError::Locked(
+            "Homies is locked; unlock with passcode first".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn sanitize_direct_create_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with("pending:") || trimmed.starts_with("room:") {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+pub(crate) fn completed_session_create_target<'a>(
+    record: Option<&'a OutboundIntent>,
+    expected_intent_id: &str,
+) -> Option<&'a str> {
+    let record = record?;
+    let clean = expected_intent_id.trim();
+    if clean.is_empty()
+        || record.intent_id != clean
+        || record.kind != OutboundIntentKind::SessionCreate
+        || record.payload.status != OutboundIntentStatus::Completed
+    {
+        return None;
+    }
+    let conv_id = record.conversation_id.trim();
+    if conv_id.is_empty() || conv_id.starts_with("pending:") || conv_id.starts_with("room:") {
+        return None;
+    }
+    Some(conv_id)
+}
+
 pub(crate) fn validate_session_create_binding(
     record: &OutboundIntent,
     gateway_id: &str,

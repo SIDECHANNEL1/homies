@@ -132,6 +132,7 @@ impl HomiesEngine {
         &self,
         intent: &mut OutboundIntent,
     ) -> CoreResult<()> {
+        let prior_selection = self.state.read().await.open_conversation_id.clone();
         let gateway_id = intent.payload.gateway_id.clone().unwrap_or_default();
         let request_id = intent.payload.wire_id.clone();
         if request_id.trim().is_empty() {
@@ -230,10 +231,12 @@ impl HomiesEngine {
                 chat.reasoning_effort = reasoning_effort;
             }
             chat.updated_at = now_secs();
-            st.open_conversation_id = Some(conv_id.clone());
+            if st.open_conversation_id == prior_selection {
+                st.open_conversation_id = Some(conv_id.clone());
+            }
             conv_id
         };
-        intent.conversation_id = conv_id.clone();
+        intent.conversation_id = conv_id;
         intent.payload.status = OutboundIntentStatus::Completed;
         intent.payload.failure_reason = None;
         intent.payload.failure_retryable = None;
@@ -241,7 +244,7 @@ impl HomiesEngine {
         self.persist_intent(intent).await?;
 
         let _ = self.sync_one_gateway(&io_gateway).await;
-        self.state.write().await.open_conversation_id = Some(conv_id);
+
         Ok(())
     }
 

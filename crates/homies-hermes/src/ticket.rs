@@ -11,6 +11,10 @@ use serde::{Deserialize, Serialize};
 use tokio_tungstenite::tungstenite::http::header::{HeaderName, HeaderValue};
 use tokio_tungstenite::tungstenite::http::HeaderMap as WsHeaderMap;
 
+use crate::endpoint_url::{
+    is_cloudflare_access_redirect, redact_sensitive_error, sanitized_redirect_origin,
+    validate_base_http_url,
+};
 use crate::error::{HermesError, Result};
 use crate::registry::AgentEndpoint;
 
@@ -103,31 +107,31 @@ pub async fn mint_gateway_ticket(
         if err.is_timeout() {
             HermesError::Timeout
         } else {
-            HermesError::WebSocket(format!("ticket mint request failed: {err}"))
+            let clean = redact_sensitive_error(&err.to_string(), &[token]);
+            HermesError::WebSocket(format!("ticket mint request failed: {clean}"))
         }
     })?;
 
     let status = response.status();
-    let body_bytes = response.bytes().await.map_err(|err| {
-        HermesError::Protocol(format!("failed to read ticket response body: {err}"))
-    })?;
-
+    if status.is_redirection() {
+        let loc = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok());
+        return Err(classify_http_redirect(status.as_u16(), loc));
+    }
     if !status.is_success() {
-        let truncated = if body_bytes.len() > MAX_ERROR_BODY_BYTES {
-            &body_bytes[..MAX_ERROR_BODY_BYTES]
-        } else {
-            &body_bytes[..]
-        };
-        let body = String::from_utf8_lossy(truncated).into_owned();
         return Err(HermesError::TicketMintFailed {
             status: status.as_u16(),
-            body,
+            body: "Ticket request rejected".to_string(),
         });
     }
-
+    let body_bytes = response
+        .bytes()
+        .await
+        .map_err(|_| HermesError::Protocol("failed to read ticket response body".to_string()))?;
     let parsed: TicketResponse = serde_json::from_slice(&body_bytes)
-        .map_err(|err| HermesError::Protocol(format!("invalid ticket response JSON: {err}")))?;
-
+        .map_err(|_| HermesError::Protocol("invalid ticket response JSON".to_string()))?;
     let ticket = parsed.ticket.trim().to_string();
     if ticket.is_empty() {
         return Err(HermesError::Protocol(
@@ -153,7 +157,8 @@ pub struct HealthProbeStatus {
 /// Probe `<base_http_url>/api/health` with a short timeout (1.5s) to detect live gateways.
 pub async fn probe_gateway_health(base_http_url: &str) -> Result<HealthProbeStatus> {
     ensure_rustls_provider();
-    let trimmed = base_http_url.trim().trim_end_matches('/');
+    let base = validate_base_http_url(base_http_url)?;
+    let trimmed = base.as_str().trim_end_matches('/');
     let url = format!("{trimmed}/api/health");
     let client = reqwest::Client::builder()
         .timeout(Duration::from_millis(1500))
@@ -178,11 +183,26 @@ pub(crate) async fn execute_json<T: DeserializeOwned>(
         if err.is_timeout() {
             HermesError::Timeout
         } else {
-            HermesError::WebSocket(format!("HTTP request to {path} failed: {err}"))
+            let clean = redact_sensitive_error(&err.to_string(), &[]);
+            HermesError::WebSocket(format!("HTTP request to {path} failed: {clean}"))
         }
     })?;
 
     let status = resp.status();
+    if status.is_redirection() {
+        let loc = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok());
+        return Err(classify_http_redirect(status.as_u16(), loc));
+    }
+    let has_cf_domain = resp.headers().contains_key("cf-access-domain");
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
     let bytes = resp.bytes().await.map_err(|err| {
         HermesError::Protocol(format!("failed to read response body from {path}: {err}"))
     })?;
@@ -193,15 +213,86 @@ pub(crate) async fn execute_json<T: DeserializeOwned>(
         } else {
             &bytes[..]
         };
+        let raw_body = String::from_utf8_lossy(truncated);
+        if matches!(status.as_u16(), 401 | 403)
+            && (has_cf_domain
+                || raw_body.contains("cloudflareaccess.com")
+                || raw_body.contains("CF-Access"))
+        {
+            let body = "Cloudflare Access rejected request; verify CF-Access headers".to_string();
+            return Err(HermesError::AuthFailed {
+                status: status.as_u16(),
+                body,
+            });
+        }
         return Err(HermesError::HttpStatus {
             status: status.as_u16(),
             path: path.to_string(),
-            body: String::from_utf8_lossy(truncated).into_owned(),
+            body: if path.starts_with("/api/auth/") {
+                "Authentication request rejected".to_string()
+            } else {
+                redact_sensitive_error(&raw_body, &[])
+            },
         });
     }
 
-    serde_json::from_slice(&bytes)
-        .map_err(|err| HermesError::Protocol(format!("invalid JSON response from {path}: {err}")))
+    if content_type.contains("text/html") {
+        let snippet = String::from_utf8_lossy(&bytes[..bytes.len().min(1024)]);
+        if has_cf_domain
+            || snippet.contains("cloudflareaccess.com")
+            || snippet.contains("/cdn-cgi/access/login")
+        {
+            let body =
+                "Cloudflare Access login wall returned; verify CF-Access headers".to_string();
+            return Err(HermesError::AuthFailed { status: 401, body });
+        }
+    }
+
+    serde_json::from_slice(&bytes).map_err(|err| {
+        if path.starts_with("/api/auth/") {
+            HermesError::Protocol(format!("invalid JSON response from {path}"))
+        } else {
+            HermesError::Protocol(format!("invalid JSON response from {path}: {err}"))
+        }
+    })
+}
+
+pub(crate) fn classify_http_redirect(status: u16, location: Option<&str>) -> HermesError {
+    if is_cloudflare_access_redirect(location) {
+        return HermesError::AuthFailed {
+            status,
+            body: "Cloudflare Access blocked request; verify CF-Access headers".to_string(),
+        };
+    }
+    let hint = sanitized_redirect_origin(location)
+        .map(|origin| format!(" to {origin}"))
+        .unwrap_or_default();
+    HermesError::InvalidEndpoint(format!(
+        "gateway returned HTTP {status} redirect{hint}; update Base URL directly"
+    ))
+}
+
+pub(crate) fn classify_ws_connect_error(err: tokio_tungstenite::tungstenite::Error) -> HermesError {
+    if let tokio_tungstenite::tungstenite::Error::Http(resp) = &err {
+        let status = resp.status();
+        if status.is_redirection() {
+            let loc = resp.headers().get("location").and_then(|v| v.to_str().ok());
+            return classify_http_redirect(status.as_u16(), loc);
+        }
+        if matches!(status.as_u16(), 401 | 403) {
+            let is_cf = resp.headers().contains_key("cf-access-domain");
+            let body = if is_cf {
+                "Cloudflare Access rejected WebSocket upgrade; verify CF-Access headers"
+            } else {
+                "WebSocket upgrade rejected by gateway authentication"
+            };
+            return HermesError::AuthFailed {
+                status: status.as_u16(),
+                body: body.to_string(),
+            };
+        }
+    }
+    HermesError::WebSocket(redact_sensitive_error(&err.to_string(), &[]))
 }
 
 pub(crate) fn insert_ws_header(headers: &mut WsHeaderMap, name: &str, value: &str) {

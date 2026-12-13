@@ -19,7 +19,45 @@ impl fmt::Debug for CoreCommand {
             Self::RegisterGateway { endpoint, .. } => f
                 .debug_struct("RegisterGateway")
                 .field("endpoint_id", &endpoint.id)
+                .field("enabled", &endpoint.enabled)
+                .field("auth_mode", &endpoint.auth_mode)
                 .field("secret", &"[REDACTED]")
+                .field("cf_access_client_secret", &"[REDACTED]")
+                .finish(),
+            Self::UpdateGateway {
+                endpoint,
+                clear_secret,
+                clear_cf_access_secret,
+                ..
+            } => f
+                .debug_struct("UpdateGateway")
+                .field("endpoint_id", &endpoint.id)
+                .field("enabled", &endpoint.enabled)
+                .field("auth_mode", &endpoint.auth_mode)
+                .field("clear_secret", clear_secret)
+                .field("clear_cf_access_secret", clear_cf_access_secret)
+                .field("secret", &"[REDACTED]")
+                .field("cf_access_client_secret", &"[REDACTED]")
+                .finish(),
+            Self::SetGatewayEnabled {
+                gateway_id,
+                enabled,
+            } => f
+                .debug_struct("SetGatewayEnabled")
+                .field("gateway_id", gateway_id)
+                .field("enabled", enabled)
+                .finish(),
+            Self::TestGateway {
+                endpoint,
+                existing_gateway_id,
+                ..
+            } => f
+                .debug_struct("TestGateway")
+                .field("endpoint_id", &endpoint.id)
+                .field("existing_gateway_id", existing_gateway_id)
+                .field("auth_mode", &endpoint.auth_mode)
+                .field("secret", &"[REDACTED]")
+                .field("cf_access_client_secret", &"[REDACTED]")
                 .finish(),
             Self::ImportConduitUri {
                 gateway_id,

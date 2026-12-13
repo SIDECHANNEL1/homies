@@ -1,7 +1,12 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useModalDismiss } from "../hooks/useModalDismiss";
 import type { CoreCommand, GatewayView } from "../types/core";
 import { resolveProfileAvatar } from "../utils/avatars";
+import {
+  listGatewayModels,
+  resolveDefaultProfileModel,
+  supportsModelReasoning,
+} from "../utils/directChatModel";
 import { dedupeGateways } from "../utils/gateways";
 import { createClientId } from "../utils/ids";
 import { Avatar } from "./Avatar";
@@ -10,14 +15,37 @@ import { IconCheck, IconClose } from "./Icons";
 interface NewChatModalProps {
   open: boolean;
   gateways: GatewayView[];
+  initialGatewayId?: string;
+  notice?: string | null;
   onClose: () => void;
   onDispatch: (command: CoreCommand) => Promise<void>;
 }
 
-export function NewChatModal({ open, gateways, onClose, onDispatch }: NewChatModalProps) {
-  const connected = dedupeGateways(gateways).filter((g) => g.connected);
+const EFFORT_OPTIONS = [
+  { value: "", label: "Default effort" },
+  { value: "none", label: "Off" },
+  { value: "low", label: "Low" },
+  { value: "medium", label: "Medium" },
+  { value: "high", label: "High" },
+  { value: "xhigh", label: "Max" },
+];
+
+export function NewChatModal({
+  open,
+  gateways,
+  initialGatewayId,
+  notice = null,
+  onClose,
+  onDispatch,
+}: NewChatModalProps) {
+  const connected = useMemo(
+    () => dedupeGateways(gateways).filter((g) => g.connected),
+    [gateways],
+  );
   const [gatewayId, setGatewayId] = useState("");
   const [profile, setProfile] = useState("");
+  const [modelOverride, setModelOverride] = useState("");
+  const [effortOverride, setEffortOverride] = useState("");
   const [title, setTitle] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -30,7 +58,13 @@ export function NewChatModal({ open, gateways, onClose, onDispatch }: NewChatMod
     requestIdRef.current = null;
     setSubmitting(false);
     setError(null);
-  }, [open]);
+    if (open) {
+      setGatewayId(initialGatewayId ?? "");
+      setProfile("");
+      setModelOverride("");
+      setEffortOverride("");
+    }
+  }, [open, initialGatewayId]);
 
   if (!open) return null;
 
@@ -47,6 +81,17 @@ export function NewChatModal({ open, gateways, onClose, onDispatch }: NewChatMod
     profiles.find((p) => p.active)?.name ??
     "default";
 
+  const modelCatalog = listGatewayModels(activeGw);
+  const uniqueModels = modelCatalog.filter(
+    (entry, idx, arr) => arr.findIndex((x) => x.model === entry.model) === idx,
+  );
+  const defaultModel = resolveDefaultProfileModel(activeGw, activeProfile);
+  const effectiveModelOverride = uniqueModels.some((m) => m.model === modelOverride)
+    ? modelOverride
+    : "";
+  const effectiveModel = effectiveModelOverride || defaultModel || "";
+  const canReason = supportsModelReasoning(effectiveModel, activeGw);
+
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (!activeGwId || submittingRef.current) return;
@@ -61,10 +106,14 @@ export function NewChatModal({ open, gateways, onClose, onDispatch }: NewChatMod
         gateway_id: activeGwId,
         profile: activeProfile || undefined,
         title: title.trim() || undefined,
+        model: effectiveModelOverride || undefined,
+        reasoning_effort: canReason && effortOverride ? effortOverride : undefined,
         intent_id: requestId,
       });
       requestIdRef.current = null;
       setTitle("");
+      setModelOverride("");
+      setEffortOverride("");
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -95,14 +144,20 @@ export function NewChatModal({ open, gateways, onClose, onDispatch }: NewChatMod
             <h2 className="pane-title">New 1:1 Chat</h2>
             <span className="pane-subtitle">
               {connected.length > 1
-                ? "Pick a Hermes. The best-connected one is already selected."
-                : "Start a direct session with the connected Hermes."}
+                ? "Pick an agent and optional model override."
+                : "Start a direct session with the connected agent."}
             </span>
           </div>
           <button type="button" className="icon-btn" aria-label="Close" onClick={onClose}>
             <IconClose size={15} />
           </button>
         </div>
+
+        {notice && (
+          <div className="banner-alert banner-warn" role="status">
+            <span>{notice}</span>
+          </div>
+        )}
 
         <form className="stack" onSubmit={handleSubmit}>
           {connected.length === 0 ? (
@@ -111,8 +166,11 @@ export function NewChatModal({ open, gateways, onClose, onDispatch }: NewChatMod
             <div className="gateway-choice-single">
               <Avatar
                 src={resolveProfileAvatar(gateways, activeGw.gateway_id, activeProfile)}
-                name={activeGw.display_name}
-                seed={activeGw.gateway_id}
+                name={
+                  profiles.find((p) => p.name === activeProfile)?.display_name ||
+                  activeGw.display_name
+                }
+                seed={`${activeGw.gateway_id}:${activeProfile}`}
                 size="sm"
               />
               <span className="gateway-choice-copy">
@@ -132,8 +190,11 @@ export function NewChatModal({ open, gateways, onClose, onDispatch }: NewChatMod
                     aria-checked={selected}
                     className={selected ? "gateway-choice selected" : "gateway-choice"}
                     onClick={() => {
+                      requestIdRef.current = null;
                       setGatewayId(gw.gateway_id);
                       setProfile("");
+                      setModelOverride("");
+                      setEffortOverride("");
                     }}
                   >
                     <Avatar
@@ -164,7 +225,12 @@ export function NewChatModal({ open, gateways, onClose, onDispatch }: NewChatMod
                     role="radio"
                     aria-checked={selected}
                     className={selected ? "profile-choice selected" : "profile-choice"}
-                    onClick={() => setProfile(p.name)}
+                    onClick={() => {
+                      requestIdRef.current = null;
+                      setProfile(p.name);
+                      setModelOverride("");
+                      setEffortOverride("");
+                    }}
                   >
                     <Avatar
                       src={resolveProfileAvatar(gateways, activeGwId, p.name)}
@@ -183,12 +249,57 @@ export function NewChatModal({ open, gateways, onClose, onDispatch }: NewChatMod
             </div>
           )}
 
+          {connected.length > 0 && (
+            <div className="row" style={{ gap: 8 }}>
+              <select
+                aria-label="Model"
+                className="select"
+                value={effectiveModelOverride}
+                onChange={(e) => {
+                  requestIdRef.current = null;
+                  setModelOverride(e.target.value);
+                }}
+              >
+                <option value="">
+                  {defaultModel ? `Agent default (${defaultModel})` : "Agent default"}
+                </option>
+                {uniqueModels.map((entry) => (
+                  <option key={entry.model} value={entry.model}>
+                    {entry.model} ({entry.providerName})
+                  </option>
+                ))}
+              </select>
+
+              {canReason && (
+                <select
+                  aria-label="Reasoning effort"
+                  className="select"
+                  style={{ maxWidth: 152 }}
+                  value={effortOverride}
+                  onChange={(e) => {
+                    requestIdRef.current = null;
+                    setEffortOverride(e.target.value);
+                  }}
+                >
+                  {EFFORT_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+          )}
+
           <input
             aria-label="Chat title"
             className="input"
             placeholder="Optional name — blank uses the agent name"
             value={title}
-            onChange={(e) => setTitle(e.target.value)}
+            onChange={(e) => {
+              requestIdRef.current = null;
+              setTitle(e.target.value);
+            }}
           />
 
           {error && (

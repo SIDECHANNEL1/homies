@@ -18,8 +18,9 @@ use crate::config::ShellConfig;
 use crate::ipc::{
     homies_dispatch, homies_focus_main_window, homies_glass_environment, homies_open_call_window,
     homies_open_chat_window, homies_platform_capabilities, homies_read_identity_file,
-    homies_set_appearance, homies_set_window_always_on_top, homies_snapshot,
-    homies_sync_glass_islands, homies_write_identity_file, spawn_event_forwarder, ShellState,
+    homies_resolve_session_create, homies_set_appearance, homies_set_window_always_on_top,
+    homies_snapshot, homies_sync_glass_islands, homies_write_identity_file, spawn_event_forwarder,
+    ShellState,
 };
 use crate::runtime::EngineRuntime;
 use crate::vibrancy::apply_window_vibrancy;
@@ -30,6 +31,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             homies_snapshot,
             homies_dispatch,
+            homies_resolve_session_create,
             homies_read_identity_file,
             homies_write_identity_file,
             homies_open_chat_window,
