@@ -29,9 +29,16 @@ enum RecordedFrame {
 
 type FrameLog = Arc<Mutex<Vec<RecordedFrame>>>;
 
+#[derive(Clone, Copy)]
+enum ApprovalReply {
+    Canonical,
+    Unsupported,
+    Dashboard(Option<u64>),
+}
+
 async fn spawn_ws_only_gateway(
     server_requests: Vec<Value>,
-    reject_ws_approval: bool,
+    approval: ApprovalReply,
 ) -> (String, FrameLog) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -62,7 +69,7 @@ async fn spawn_ws_only_gateway(
             let ready = json!({
                 "jsonrpc": "2.0",
                 "method": "gateway.ready",
-                "params": {"session_authority": true}
+                "params": {"session_authority": !matches!(approval, ApprovalReply::Dashboard(_))}
             });
             if ws
                 .send(Message::Text(format!("{ready}\n").into()))
@@ -84,8 +91,25 @@ async fn spawn_ws_only_gateway(
                                 .unwrap()
                                 .push(RecordedFrame::Rpc(req.method.clone(), params));
                             let resp = match req.method.as_str() {
-                                "approval.respond" if reject_ws_approval => {
+                                "approval.respond"
+                                    if matches!(approval, ApprovalReply::Unsupported) =>
+                                {
                                     RpcResponse::err(req.id, -32601, "unsupported", None)
+                                }
+                                "approval.respond"
+                                    if matches!(approval, ApprovalReply::Dashboard(_)) =>
+                                {
+                                    match approval {
+                                        ApprovalReply::Dashboard(Some(n)) => {
+                                            RpcResponse::ok(req.id, json!({"resolved":n}))
+                                        }
+                                        _ => RpcResponse::err(
+                                            req.id,
+                                            5004,
+                                            "approval unavailable",
+                                            None,
+                                        ),
+                                    }
                                 }
                                 "approval.respond" | "clarify.respond" => {
                                     RpcResponse::ok(req.id, json!({"ok": true}))
@@ -179,7 +203,7 @@ async fn attach_ws_gateway(engine: &Arc<HomiesEngine>, gw_id: &str, ws_url: &str
         GatewayRuntimeState {
             endpoint_id: gw_id.to_string(),
             connected: true,
-            session_authority: true,
+            session_authority: ws.is_session_authority(),
             instance_id: Some("inst-1".into()),
             ..Default::default()
         },
@@ -221,7 +245,7 @@ async fn ws_only_gateway_answers_approval_clarify_sudo_secret_idempotently() {
             "kind": "secret", "session_id": "s1", "prompt": "API secret?"
         }}),
     ];
-    let (ws_url, log) = spawn_ws_only_gateway(requests, false).await;
+    let (ws_url, log) = spawn_ws_only_gateway(requests, ApprovalReply::Canonical).await;
     let mut chat = DirectChatRecord::new("dm:inst-1:s1", "gw", "s1", "Chat");
     chat.execution_generation = 5;
     engine
@@ -289,7 +313,7 @@ async fn ws_only_gateway_answers_approval_clarify_sudo_secret_idempotently() {
 #[tokio::test]
 async fn polled_http_waiting_item_falls_back_to_conduit_http() {
     let engine = setup_engine().await;
-    let (ws_url, log) = spawn_ws_only_gateway(Vec::new(), true).await;
+    let (ws_url, log) = spawn_ws_only_gateway(Vec::new(), ApprovalReply::Unsupported).await;
     let (http_url, http_paths) = spawn_http_waiting_server().await;
     attach_ws_gateway(&engine, "gw", &ws_url, &http_url).await;
 
@@ -356,4 +380,48 @@ async fn polled_http_waiting_item_falls_back_to_conduit_http() {
         .await;
     assert!(err.is_err());
     assert_eq!(http_paths.lock().unwrap().len(), before_http);
+}
+#[tokio::test]
+async fn dashboard_approval_requires_one_resolution_and_never_retries_service_errors() {
+    for resolved in [Some(0), Some(1), None] {
+        let engine = setup_engine().await;
+        let (url, log) = spawn_ws_only_gateway(vec![], ApprovalReply::Dashboard(resolved)).await;
+        attach_ws_gateway(&engine, "gw", &url, "http://127.0.0.1:9").await;
+        let req = serde_json::from_value(
+            json!({"jsonrpc":"2.0","id":"srq-approval","method":"approval","params":{
+                "session_id":"s1","request_id":"approval-qa","choices":["once","deny"]
+            }}),
+        )
+        .unwrap();
+        engine
+            .handle_ws_event("gw", homies_hermes::events::server_request_to_event(req))
+            .await;
+        let item = engine.state.read().await.waiting_items[0].clone();
+        let result = engine
+            .dispatch(CoreCommand::RespondWaiting {
+                item_id: item.id,
+                choice: "deny".into(),
+                answer_text: None,
+            })
+            .await;
+        // A round trip drains earlier writes, including a mistaken second response.
+        let ws = engine.clone_ws("gw").await.unwrap();
+        let _ = ws.session_resume("s1", None).await;
+        let st = engine.state.read().await;
+        let frames = log.lock().unwrap();
+        let accepted = resolved == Some(1);
+        assert_eq!(result.is_ok(), accepted);
+        assert_eq!(st.waiting_items.is_empty(), accepted);
+        assert_eq!(st.gateways["gw"].live_server_requests.is_empty(), accepted);
+        let decisions: Vec<_> = frames
+            .iter()
+            .filter(|f| {
+                matches!(f, RecordedFrame::ServerResponse(..))
+                    || matches!(f,RecordedFrame::Rpc(m,_) if m=="approval.respond")
+            })
+            .collect();
+        assert!(
+            matches!(decisions.as_slice(), [RecordedFrame::Rpc(_,p)] if p["request_id"]=="approval-qa" && p["choice"]=="deny")
+        );
+    }
 }

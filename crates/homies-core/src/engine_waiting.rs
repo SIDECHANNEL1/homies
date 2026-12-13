@@ -169,16 +169,19 @@ impl HomiesEngine {
         if let Ok(ws) = self.clone_ws(&item.gateway_id).await {
             if let Some(pid) = prompt_id.as_deref().filter(|_| !sid.is_empty()) {
                 match ws.approval_respond(sid, exec_gen, pid, choice).await {
-                    Ok(_) => return Ok(()),
-                    Err(err) if !is_http_polled(item) => {
-                        if let Some(srq) = srq_id.as_deref() {
-                            ws.respond_server_request(srq, json!({ "choice": choice }))
-                                .await?;
-                            return Ok(());
-                        }
-                        return Err(CoreError::Hermes(err));
+                    Ok(reply)
+                        if ws.is_session_authority() || reply["resolved"].as_u64() == Some(1) =>
+                    {
+                        return Ok(())
                     }
-                    Err(_) => {}
+                    Ok(_) => {
+                        return Err(CoreError::InvalidCommand(
+                            "Gateway did not confirm this approval decision".into(),
+                        ))
+                    }
+                    // Only an unsupported method proves the decision was not applied.
+                    Err(homies_hermes::HermesError::RpcError { code: -32601, .. }) => {}
+                    Err(err) => return Err(err.into()),
                 }
             }
             if let Some(srq) = srq_id.as_deref() {
