@@ -232,11 +232,15 @@ export interface GatewayView {
   display_name: string;
   instance_id?: string | null;
   base_http_url: string;
+  default_profile?: string | null;
   auth_mode: GatewayAuthMode;
   username?: string | null;
   role_tag?: string | null;
   accent_color?: string | null;
   cf_access_client_id?: string | null;
+  has_stored_secret?: boolean;
+  awaitingImportCredentials?: boolean;
+  has_cf_access_secret?: boolean;
   enabled: boolean;
   connected: boolean;
   connecting: boolean;
@@ -301,4 +305,33 @@ export interface GroupMemberSpec {
   display_name: string;
 }
 
-export type ScopeFilter = "all" | "direct" | "groups" | "needs";
+export interface GatewayTestResult {
+  endpoint_id: string;
+  base_http_url: string;
+  ok: boolean;
+  server_version?: string | null;
+  authenticated_user?: string | null;
+  conduit_plugin_available: boolean;
+  instance_id?: string | null;
+  latency_ms: number;
+  message: string;
+}
+
+export interface GatewaySaveOutcome {
+  gateway_id: string;
+  saved: boolean;
+  connection_attempted: boolean;
+  connected: boolean;
+  connection_error?: string | null;
+}
+
+export type SettingsSection = "gateways" | "appearance" | "security";
+
+export interface DirectContactTarget {
+  gatewayId: string;
+  profile: string;
+}
+
+export type DirtyBoxTab = "homies" | "chats";
+
+export type ScopeFilter = "dirty_box" | "groups" | "needs";

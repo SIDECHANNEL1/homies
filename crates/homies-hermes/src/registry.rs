@@ -5,6 +5,9 @@ use std::collections::{BTreeMap, HashSet};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::endpoint_url::{
+    canonical_endpoint_destination, parse_conduit_connect_uri_with_mode, validate_base_http_url,
+};
 use crate::error::{HermesError, Result};
 
 const SOCKET_TICKET_PATH: &str = "/api/auth/ws-ticket";
@@ -44,51 +47,8 @@ impl std::fmt::Debug for ParsedConduitUri {
 
 /// Parse a `conduit://connect?url=...&username=...&password=...` deep-link URI.
 pub fn parse_conduit_connect_uri(raw: &str) -> Result<ParsedConduitUri> {
-    let trimmed = raw.trim();
-    let parsed = Url::parse(trimmed).map_err(|err| {
-        HermesError::InvalidEndpoint(format!("invalid conduit:// URI '{trimmed}': {err}"))
-    })?;
-    if parsed.scheme() != "conduit" || parsed.host_str() != Some("connect") {
-        return Err(HermesError::InvalidEndpoint(
-            "expected conduit://connect?... URI".to_string(),
-        ));
-    }
-
-    let mut base_url = None;
-    let mut username = None;
-    let mut password = None;
-
-    for (k, v) in parsed.query_pairs() {
-        match k.as_ref() {
-            "url" | "address" => {
-                let val = v.trim();
-                if !val.is_empty() {
-                    base_url = Some(val.to_string());
-                }
-            }
-            "username" | "user" => {
-                let val = v.trim();
-                if !val.is_empty() {
-                    username = Some(val.to_string());
-                }
-            }
-            "password" | "pass" if !v.is_empty() => {
-                password = Some(v.into_owned());
-            }
-            _ => {}
-        }
-    }
-
-    let base_http_url = base_url.ok_or_else(|| {
-        HermesError::InvalidEndpoint("conduit://connect URI is missing 'url' parameter".to_string())
-    })?;
-    validate_base_http_url(&base_http_url)?;
-
-    Ok(ParsedConduitUri {
-        base_http_url,
-        username,
-        password,
-    })
+    let (parsed, _) = parse_conduit_connect_uri_with_mode(raw)?;
+    Ok(parsed)
 }
 
 /// Configuration for a single Hermes Agent gateway endpoint.
@@ -180,11 +140,17 @@ impl AgentEndpoint {
         self
     }
 
-    /// Validate endpoint identifiers and base HTTP(S) URL.
+    /// Validate endpoint identifiers, optional header metadata, and base HTTP(S) URL.
     pub fn validate(&self) -> Result<()> {
-        if self.id.trim().is_empty() {
+        let id = self.id.trim();
+        if id.is_empty() {
             return Err(HermesError::InvalidEndpoint(
                 "endpoint id must not be empty".to_string(),
+            ));
+        }
+        if id.chars().any(char::is_control) {
+            return Err(HermesError::InvalidEndpoint(
+                "endpoint id must not contain control characters".to_string(),
             ));
         }
         if self.display_name.trim().is_empty() {
@@ -192,8 +158,54 @@ impl AgentEndpoint {
                 "endpoint display_name must not be empty".to_string(),
             ));
         }
+        if self.display_name.chars().any(char::is_control) {
+            return Err(HermesError::InvalidEndpoint(
+                "endpoint display_name must not contain control characters".to_string(),
+            ));
+        }
+        if self
+            .username
+            .as_deref()
+            .is_some_and(|u| u.chars().any(char::is_control))
+        {
+            return Err(HermesError::InvalidEndpoint(
+                "endpoint username must not contain control characters".to_string(),
+            ));
+        }
+        if self
+            .cf_access_client_id
+            .as_deref()
+            .is_some_and(|id| id.chars().any(char::is_control))
+        {
+            return Err(HermesError::InvalidEndpoint(
+                "cf_access_client_id must not contain control characters".to_string(),
+            ));
+        }
+        for (name, val) in &self.extra_headers {
+            if name.trim().is_empty()
+                || name.chars().any(char::is_control)
+                || val.chars().any(char::is_control)
+            {
+                return Err(HermesError::InvalidEndpoint(
+                    "extra_headers must not contain empty names or control characters".to_string(),
+                ));
+            }
+        }
         let _ = validate_base_http_url(&self.base_http_url)?;
         Ok(())
+    }
+
+    /// Canonical destination (`scheme://host:effective_port/normalized_path`) for this endpoint.
+    pub fn canonical_destination(&self) -> Result<String> {
+        canonical_endpoint_destination(&self.base_http_url)
+    }
+
+    /// True when both endpoints point to the exact same normalized scheme, host, port, and base path.
+    pub fn same_destination(&self, other: &Self) -> bool {
+        let Ok(a) = self.canonical_destination() else {
+            return false;
+        };
+        other.canonical_destination().is_ok_and(|b| a == b)
     }
 
     /// Derive an HTTP URL under this endpoint's base URL (e.g., `/api/health`).
@@ -254,35 +266,6 @@ impl AgentEndpoint {
         url.query_pairs_mut().clear().append_pair(key, value);
         Ok(url)
     }
-}
-
-fn validate_base_http_url(raw: &str) -> Result<Url> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(HermesError::InvalidEndpoint(
-            "base_http_url must not be empty".to_string(),
-        ));
-    }
-    let url = Url::parse(trimmed).map_err(|err| {
-        HermesError::InvalidEndpoint(format!("malformed base_http_url '{trimmed}': {err}"))
-    })?;
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err(HermesError::InvalidEndpoint(format!(
-            "unsupported scheme '{}'; expected http or https",
-            url.scheme()
-        )));
-    }
-    if url.host_str().is_none() {
-        return Err(HermesError::InvalidEndpoint(
-            "base_http_url must include a host".to_string(),
-        ));
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err(HermesError::InvalidEndpoint(
-            "base_http_url must not embed credentials".to_string(),
-        ));
-    }
-    Ok(url)
 }
 
 /// Serializable registry managing multiple Hermes Agent fleet endpoints.

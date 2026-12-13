@@ -23,14 +23,14 @@ export function createSvgAvatarDataUrl(
 }
 
 export const MOCK_PROFILE_AVATARS: Record<string, Record<string, string>> = {
-  m1n1: {
+  atlas: {
     default: createSvgAvatarDataUrl("M1", "#2b3344", "#1b202b", "#7aaef8"),
     research: createSvgAvatarDataUrl("RS", "#27383a", "#192527", "#6ee7b7"),
   },
-  meari: {
+  maple: {
     default: createSvgAvatarDataUrl("MR", "#2b3b34", "#1b2621", "#34d399"),
   },
-  btcvps: {
+  boreal: {
     default: createSvgAvatarDataUrl("BT", "#362f46", "#231e2e", "#a78bfa"),
   },
 };

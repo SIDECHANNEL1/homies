@@ -15,7 +15,7 @@ describe("Homies UX Wave 1", () => {
     await renderApp(bridge);
 
     const sidebar = screen.getByRole("complementary", { name: "Conversations" });
-    fireEvent.click(within(sidebar).getByText("m1n1 Workspace"));
+    fireEvent.click(within(sidebar).getByText("atlas Workspace"));
 
     const timeline = screen.getByRole("region", { name: "Chat Timeline" });
     const reasoningSurface = within(timeline).getByLabelText("Reasoning");
@@ -46,14 +46,14 @@ describe("Homies UX Wave 1", () => {
 
     // Switch away and back -> reasoning remains expanded.
     fireEvent.click(within(sidebar).getByText("Ops Council"));
-    fireEvent.click(within(sidebar).getByText("m1n1 Workspace"));
+    fireEvent.click(within(sidebar).getByText("atlas Workspace"));
     const persistedToggle = within(within(timeline).getByLabelText("Reasoning")).getByRole("button");
     expect(persistedToggle).toHaveAttribute("aria-expanded", "true");
 
     // Streaming split + soap bubbles outside message bubbles.
     const snap = await bridge.getSnapshot();
     snap.conversations = snap.conversations.map((c) =>
-      c.id === "dm:m1n1:sess-main" ? { ...c, working: true } : c,
+      c.id === "dm:atlas:sess-main" ? { ...c, working: true } : c,
     );
     snap.open_streaming_thinking = "Planning incremental patch";
     snap.open_streaming_text = "Streaming final summary";
@@ -70,7 +70,7 @@ describe("Homies UX Wave 1", () => {
       ...snap.open_messages,
       {
         id: "ev-sys",
-        conversation_id: "dm:m1n1:sess-main",
+        conversation_id: "dm:atlas:sess-main",
         seq: 10,
         role: "system",
         sender_name: "System",
@@ -82,7 +82,7 @@ describe("Homies UX Wave 1", () => {
       },
       {
         id: "ev-inter",
-        conversation_id: "dm:m1n1:sess-main",
+        conversation_id: "dm:atlas:sess-main",
         seq: 11,
         role: "assistant",
         sender_name: "Default",
@@ -94,7 +94,7 @@ describe("Homies UX Wave 1", () => {
       },
     ];
     await act(async () => {
-      await bridge.dispatch({ command: "open_conversation", conversation_id: "dm:m1n1:sess-main" });
+      await bridge.dispatch({ command: "open_conversation", conversation_id: "dm:atlas:sess-main" });
     });
     // Emit updated snapshot directly via state update path using a fresh bridge subscriber trigger:
     const customBridge = new MockCoreBridge(snap);
@@ -118,33 +118,33 @@ describe("Homies UX Wave 1", () => {
     const header = screen.getByTestId("timeline-header");
     expect(within(header).getByLabelText("Ops Council group avatar")).toBeInTheDocument();
     expect(within(header).getByText("Ops Council")).toBeInTheDocument();
-    expect(within(header).getByText("2 members across m1n1 + meari")).toBeInTheDocument();
-    expect(within(header).queryByText("M1N1 Core")).toBeNull();
-    expect(within(header).queryByText("Meari Win")).toBeNull();
+    expect(within(header).getByText("2 members across atlas + maple")).toBeInTheDocument();
+    expect(within(header).queryByText("ATLAS Core")).toBeNull();
+    expect(within(header).queryByText("Maple Win")).toBeNull();
 
     // Every incoming group message row has sender avatar + name.
     const row2 = screen.getByTestId("msg-row-rm-2");
-    expect(within(row2).getByAltText("M1N1 Core avatar")).toBeInTheDocument();
-    expect(within(row2).getByText(/M1N1 Core/)).toBeInTheDocument();
+    expect(within(row2).getByAltText("ATLAS Core avatar")).toBeInTheDocument();
+    expect(within(row2).getByText(/ATLAS Core/)).toBeInTheDocument();
 
     const row3 = screen.getByTestId("msg-row-rm-3");
-    expect(within(row3).getByAltText("Meari Win avatar")).toBeInTheDocument();
-    expect(within(row3).getByText(/Meari Win/)).toBeInTheDocument();
+    expect(within(row3).getByAltText("Maple Win avatar")).toBeInTheDocument();
+    expect(within(row3).getByText(/Maple Win/)).toBeInTheDocument();
 
     // Switch to 1:1 chat -> header shows agent avatar image; message row omits repeated avatar.
     const sidebar = screen.getByRole("complementary", { name: "Conversations" });
-    fireEvent.click(within(sidebar).getByText("m1n1 Workspace"));
-    expect(within(header).getByAltText("m1n1 Workspace avatar")).toBeInTheDocument();
+    fireEvent.click(within(sidebar).getByText("atlas Workspace"));
+    expect(within(header).getByAltText("atlas Workspace avatar")).toBeInTheDocument();
     expect(screen.queryByTestId("msg-row-dm-2")).toBeNull();
   });
 
   it("replaces sidebar message preview with working indicator while working and preserves drafts", async () => {
     const bundle = createInitialMockData();
     bundle.snapshot.conversations = bundle.snapshot.conversations.map((c) => {
-      if (c.id === "dm:btcvps:sess-ops") {
+      if (c.id === "dm:boreal:sess-ops") {
         return { ...c, working: true, live_status_label: "Scanning journalctl…" };
       }
-      if (c.id === "dm:m1n1:sess-main") {
+      if (c.id === "dm:atlas:sess-main") {
         return { ...c, working: true, draft_text: "Hold deployment" };
       }
       return c;
@@ -157,7 +157,7 @@ describe("Homies UX Wave 1", () => {
     expect(within(vpsRow).getByTestId("typing-indicator")).toHaveTextContent("Scanning journalctl…");
     expect(within(vpsRow).queryByText("Check Honcho service memory usage on VPS.")).toBeNull();
 
-    const m1Row = within(sidebar).getByText("m1n1 Workspace").closest("button")!;
+    const m1Row = within(sidebar).getByText("atlas Workspace").closest("button")!;
     expect(within(m1Row).getByText("Hold deployment")).toBeInTheDocument();
   });
 
@@ -215,17 +215,17 @@ describe("Homies UX Wave 1", () => {
     act(() => {
       bridge.simulateIncomingCall({
         call_id: "ring-wave1-1",
-        gateway_id: "m1n1",
+        gateway_id: "atlas",
         profile: "default",
-        title: "m1n1 Workspace",
-        conversation_id: "dm:m1n1:sess-main",
+        title: "atlas Workspace",
+        conversation_id: "dm:atlas:sess-main",
         session_ids: ["sess-main"],
         reason: "Needs quick sign-off",
       });
     });
 
     const sheet = await screen.findByTestId("call-sheet");
-    expect(within(sheet).getByText("m1n1 Workspace")).toBeInTheDocument();
+    expect(within(sheet).getByText("atlas Workspace")).toBeInTheDocument();
     expect(within(sheet).getByText("Needs quick sign-off")).toBeInTheDocument();
 
     fireEvent.click(within(sheet).getByLabelText("Accept call"));
@@ -236,7 +236,7 @@ describe("Homies UX Wave 1", () => {
     expect(commandsOf(bridge, "answer_conduit_call")[0]?.hold_s).toBe(300);
 
     const hud = await screen.findByTestId("call-hud");
-    expect(within(hud).getByText("m1n1 Workspace")).toBeInTheDocument();
+    expect(within(hud).getByText("atlas Workspace")).toBeInTheDocument();
 
     fireEvent.click(within(hud).getByLabelText("End call"));
     await waitFor(() => {
@@ -257,13 +257,13 @@ describe("Homies UX Wave 1", () => {
     await renderApp(bridge);
 
     const sidebar = screen.getByRole("complementary", { name: "Conversations" });
-    fireEvent.click(within(sidebar).getByText("m1n1 Workspace"));
+    fireEvent.click(within(sidebar).getByText("atlas Workspace"));
 
     fireEvent.click(await screen.findByRole("button", { name: /Edit Persona/i }));
     const dialog = await screen.findByRole("dialog", { name: "Edit Agent Persona" });
 
     fireEvent.change(within(dialog).getByLabelText("Display Name"), {
-      target: { value: "M1N1 Architect" },
+      target: { value: "ATLAS Architect" },
     });
     fireEvent.change(within(dialog).getByLabelText("Description"), {
       target: { value: "Systems lead on macOS node" },
@@ -277,8 +277,8 @@ describe("Homies UX Wave 1", () => {
       expect(commandsOf(bridge, "update_profile_persona")).toHaveLength(1);
     });
     const cmd = commandsOf(bridge, "update_profile_persona")[0];
-    expect(cmd?.display_name).toBe("M1N1 Architect");
+    expect(cmd?.display_name).toBe("ATLAS Architect");
     expect(cmd?.soul).toBe("Verify every invariant before shipping.");
-    expect(await screen.findByText("M1N1 Architect")).toBeInTheDocument();
+    expect(await screen.findByText("ATLAS Architect")).toBeInTheDocument();
   });
 });

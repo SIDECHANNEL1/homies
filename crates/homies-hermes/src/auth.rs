@@ -120,6 +120,22 @@ impl GatewayHttpClient {
     /// Create a new cookie-jar HTTP client for the given endpoint and credentials.
     pub fn new(endpoint: AgentEndpoint, credentials: GatewayCredentials) -> Result<Self> {
         endpoint.validate()?;
+        let cf_id = credentials
+            .cf_access_client_id
+            .as_deref()
+            .or(endpoint.cf_access_client_id.as_deref())
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        let cf_secret = credentials
+            .cf_access_client_secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        if cf_id.is_some() != cf_secret.is_some() {
+            return Err(HermesError::InvalidEndpoint(
+                "Cloudflare Access requires both Client ID and Client Secret".to_string(),
+            ));
+        }
         let http = build_cookie_http_client()?;
         Ok(Self {
             http,
@@ -311,28 +327,30 @@ impl GatewayHttpClient {
         execute_json(req, path).await
     }
 
-    /// Inject Conduit, Cloudflare Access, and custom headers onto a WebSocket upgrade request.
-    pub fn apply_ws_headers(&self, headers: &mut WsHeaderMap) {
-        insert_ws_header(headers, CONDUIT_CLIENT_HEADER, CONDUIT_CLIENT_VALUE);
-        insert_ws_header(headers, CONDUIT_PLATFORM_HEADER, CONDUIT_PLATFORM_VALUE);
-
-        if let Some(id) = self
+    fn resolved_cf_access_pair(&self) -> Option<(&str, &str)> {
+        let id = self
             .credentials
             .cf_access_client_id
             .as_deref()
             .or(self.endpoint.cf_access_client_id.as_deref())
             .map(str::trim)
-            .filter(|v| !v.is_empty())
-        {
-            insert_ws_header(headers, "CF-Access-Client-Id", id);
-        }
-        if let Some(secret) = self
+            .filter(|v| !v.is_empty())?;
+        let secret = self
             .credentials
             .cf_access_client_secret
             .as_deref()
             .map(str::trim)
-            .filter(|v| !v.is_empty())
-        {
+            .filter(|v| !v.is_empty())?;
+        Some((id, secret))
+    }
+
+    /// Inject Conduit, Cloudflare Access, and custom headers onto a WebSocket upgrade request.
+    pub fn apply_ws_headers(&self, headers: &mut WsHeaderMap) {
+        insert_ws_header(headers, CONDUIT_CLIENT_HEADER, CONDUIT_CLIENT_VALUE);
+        insert_ws_header(headers, CONDUIT_PLATFORM_HEADER, CONDUIT_PLATFORM_VALUE);
+
+        if let Some((id, secret)) = self.resolved_cf_access_pair() {
+            insert_ws_header(headers, "CF-Access-Client-Id", id);
             insert_ws_header(headers, "CF-Access-Client-Secret", secret);
         }
         for (k, v) in &self.endpoint.extra_headers {
@@ -379,24 +397,10 @@ impl GatewayHttpClient {
             }
         }
 
-        if let Some(id) = self
-            .credentials
-            .cf_access_client_id
-            .as_deref()
-            .or(self.endpoint.cf_access_client_id.as_deref())
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-        {
-            req = req.header("CF-Access-Client-Id", id);
-        }
-        if let Some(secret) = self
-            .credentials
-            .cf_access_client_secret
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-        {
-            req = req.header("CF-Access-Client-Secret", secret);
+        if let Some((id, secret)) = self.resolved_cf_access_pair() {
+            req = req
+                .header("CF-Access-Client-Id", id)
+                .header("CF-Access-Client-Secret", secret);
         }
         for (k, v) in &self.endpoint.extra_headers {
             req = req.header(k.as_str(), v.as_str());

@@ -11,16 +11,16 @@ import type {
 import type { CoreBridge } from "./bridge";
 import { createInitialMockData } from "./mockData";
 import { MockIdentityStore } from "./mockIdentity";
+import { MockIntentJournal } from "./mockIntents";
+import { MockGatewayRuntime } from "./mockGatewayOps";
 import {
   applyMockSendMessage,
   applyMockSessionConfig,
   applyPersonaUpdate,
   createDefaultCallRing,
-  createImportedYumekoGateway,
   createMockDirectSummary,
   createMockGroupSummary,
   createOlderMockMessages,
-  createRegisteredGateway,
 } from "./mockHelpers";
 
 export class MockCoreBridge implements CoreBridge {
@@ -30,7 +30,8 @@ export class MockCoreBridge implements CoreBridge {
   private pendingRingsByGateway: Record<string, CallRing[]> = {};
   public readonly dispatchedCommands: CoreCommand[] = [];
   public readonly identityStore = new MockIdentityStore();
-  private seenIntentIds = new Set<string>();
+  private intentJournal = new MockIntentJournal();
+  public readonly gatewayRuntime: MockGatewayRuntime;
   private seq = 100;
 
   constructor(initial?: AppStateSnapshot) {
@@ -40,10 +41,18 @@ export class MockCoreBridge implements CoreBridge {
     if (!initial && this.snapshot.open_conversation_id) {
       this.snapshot.open_messages = this.messagesByConv[this.snapshot.open_conversation_id] ?? [];
     }
+    this.gatewayRuntime = new MockGatewayRuntime(this.snapshot);
   }
 
   async getSnapshot(): Promise<AppStateSnapshot> {
     return structuredClone(this.snapshot);
+  }
+
+  async resolveSessionCreate(intentId: string): Promise<string | null> {
+    if (this.snapshot.locked) {
+      throw new Error("Homies is locked");
+    }
+    return this.intentJournal.resolveCompletedSessionCreate(intentId);
   }
 
   async readIdentityFile(gwId: string, profile: string, file: IdentityFileId): Promise<IdentityFileReadResult> {
@@ -74,7 +83,7 @@ export class MockCoreBridge implements CoreBridge {
 
   public queueSimulatedRing(gatewayId?: string, overrides?: Partial<CallRing>): CallRing {
     const ring = createDefaultCallRing(this.snapshot, gatewayId, overrides);
-    const gwId = ring.gateway_id ?? "m1n1";
+    const gwId = ring.gateway_id ?? "atlas";
     const list = this.pendingRingsByGateway[gwId] ?? [];
     this.pendingRingsByGateway[gwId] = [...list.filter((r) => r.call_id !== ring.call_id), ring];
     return ring;
@@ -82,7 +91,7 @@ export class MockCoreBridge implements CoreBridge {
 
   public simulateIncomingCall(overrides?: Partial<CallRing>): CallRing {
     const ring = this.queueSimulatedRing(overrides?.gateway_id ?? undefined, overrides);
-    const gwId = ring.gateway_id ?? "m1n1";
+    const gwId = ring.gateway_id ?? "atlas";
     this.emit({
       event: "call_rings_received",
       gateway_id: gwId,
@@ -123,69 +132,26 @@ export class MockCoreBridge implements CoreBridge {
       case "set_passcode":
         this.emitState();
         return;
-      case "register_gateway": {
-        const gw = createRegisteredGateway(command.endpoint);
-        const idx = this.snapshot.gateways.findIndex((g) => g.gateway_id === gw.gateway_id);
-        if (idx >= 0) this.snapshot.gateways[idx] = gw;
-        else this.snapshot.gateways.push(gw);
-        this.emitState();
-        return;
-      }
-      case "import_conduit_uri": {
-        const parsed = new URL(command.uri.replace("conduit://", "https://"));
-        const target = parsed.searchParams.get("url") ?? "https://node.example";
-        const username = parsed.searchParams.get("username");
-        const id = command.gateway_id?.trim() || "imported-gw";
-        await this.dispatch({
-          command: "register_gateway",
-          endpoint: {
-            id,
-            display_name: command.display_name?.trim() || id,
-            base_http_url: target,
-            enabled: true,
-            auth_mode: username ? "password" : "auto",
-            username,
-          },
-          secret: parsed.searchParams.get("password") ?? "",
-        });
-        return;
-      }
+      case "register_gateway":
+      case "import_conduit_uri":
+      case "update_gateway":
+      case "set_gateway_enabled":
+      case "test_gateway":
+      case "update_gateway_secret":
       case "remove_gateway":
-        this.snapshot.gateways = this.snapshot.gateways.filter(
-          (g) => g.gateway_id !== command.gateway_id,
-        );
-        this.emitState();
-        return;
       case "connect_gateway":
       case "disconnect_gateway":
-        this.snapshot.gateways = this.snapshot.gateways.map((g) =>
-          g.gateway_id === command.gateway_id
-            ? { ...g, connected: command.command === "connect_gateway" }
-            : g,
+      case "auto_import_local":
+      case "setup_gateway_multiplayer":
+      case "link_gateways":
+      case "set_gateway_link_own":
+      case "unlink_gateway": {
+        this.gatewayRuntime.execute(
+          this.snapshot,
+          command,
+          (ev) => this.emit(ev),
+          () => this.emitState(),
         );
-        this.emitState();
-        return;
-      case "auto_import_local": {
-        if (!this.snapshot.gateways.some((g) => g.gateway_id === "yumeko")) {
-          this.snapshot.gateways.push(createImportedYumekoGateway());
-        }
-        this.emitState();
-        return;
-      }
-      case "update_gateway_secret": {
-        this.snapshot.gateways = this.snapshot.gateways.map((g) =>
-          g.gateway_id === command.gateway_id
-            ? {
-                ...g,
-                enabled: true,
-                connected: true,
-                last_error: null,
-                server_version: g.server_version ?? "0.24.0",
-                authenticated_user: g.username ?? "local",
-              }
-            : g,
-        );
-        this.emitState();
         return;
       }
       case "open_conversation":
@@ -217,24 +183,19 @@ export class MockCoreBridge implements CoreBridge {
         this.emitState();
         return;
       case "create_direct_chat": {
-        if (command.intent_id) {
-          if (this.seenIntentIds.has(`create:${command.intent_id}`)) {
-            return;
-          }
-          this.seenIntentIds.add(`create:${command.intent_id}`);
+        if (this.intentJournal.checkExistingSessionCreate(command)) {
+          return;
         }
         const conv = createMockDirectSummary(command, this.snapshot.gateways, ++this.seq);
         this.snapshot.conversations.unshift(conv);
         this.messagesByConv[conv.id] = [];
         this.snapshot.open_conversation_id = conv.id;
+        this.intentJournal.recordCompletedSessionCreate(command, conv.id);
         this.emitState();
         return;
       }
       case "send_message": {
-        if (command.intent_id) {
-          if (this.seenIntentIds.has(`send:${command.intent_id}`)) return;
-          this.seenIntentIds.add(`send:${command.intent_id}`);
-        }
+        if (this.intentJournal.checkAndRecordMessageSend(command)) return;
         applyMockSendMessage(this.snapshot, this.messagesByConv, command, ++this.seq);
         this.emitState();
         return;
@@ -410,7 +371,7 @@ export class MockCoreBridge implements CoreBridge {
         return;
       case "request_conduit_call": {
         const conv = this.snapshot.conversations.find((c) => c.id === command.conversation_id);
-        const gwId = conv?.gateway_id ?? this.snapshot.gateways[0]?.gateway_id ?? "m1n1";
+        const gwId = conv?.gateway_id ?? this.snapshot.gateways[0]?.gateway_id ?? "atlas";
         this.emit({
           event: "toast_notice",
           level: "info",

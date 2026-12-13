@@ -5,6 +5,7 @@ import type {
   UnifiedConversationSummary,
   UnifiedMessage,
 } from "../types/core";
+import { getCompositionSessionKey } from "../utils/directCompositionHelpers";
 import { createClientId } from "../utils/ids";
 
 export interface QueuedOfflinePrompt {
@@ -56,19 +57,23 @@ export function useComposerSubmit({
   const onSendRef = useRef(onSend);
   onSendRef.current = onSend;
 
-  const convId = conversation?.id ?? null;
-  const offlineQueue = convId ? (offlineQueues[convId] ?? []) : [];
+  const sessionKey = getCompositionSessionKey(conversation);
+  const activeKeyRef = useRef<string | null>(sessionKey);
+  const offlineQueue = sessionKey ? (offlineQueues[sessionKey] ?? []) : [];
   const gatewayConnected = activeGateway?.connected ?? true;
 
   useEffect(() => {
+    activeKeyRef.current = sessionKey;
+    inFlightRef.current = false;
+    setSubmitting(false);
     pendingIntentIdRef.current = null;
     setSendError(null);
-  }, [convId]);
+  }, [sessionKey]);
 
   const headOfflineItem = offlineQueue[0] ?? null;
 
   useEffect(() => {
-    if (!convId || !gatewayConnected || !headOfflineItem || flushingOfflineRef.current) return;
+    if (!sessionKey || !gatewayConnected || !headOfflineItem || flushingOfflineRef.current) return;
 
     let cancelled = false;
     flushingOfflineRef.current = true;
@@ -87,7 +92,7 @@ export function useComposerSubmit({
         if (!cancelled) {
           setOfflineQueues((prev) => ({
             ...prev,
-            [convId]: (prev[convId] ?? []).filter((q) => q.intentId !== item.intentId),
+            [sessionKey]: (prev[sessionKey] ?? []).filter((q) => q.intentId !== item.intentId),
           }));
         }
       } catch (err) {
@@ -102,7 +107,7 @@ export function useComposerSubmit({
     return () => {
       cancelled = true;
     };
-  }, [convId, gatewayConnected, headOfflineItem]);
+  }, [sessionKey, gatewayConnected, headOfflineItem]);
 
   const resetPendingIntent = () => {
     pendingIntentIdRef.current = null;
@@ -113,7 +118,8 @@ export function useComposerSubmit({
   };
 
   const submitMessage = async () => {
-    if (inFlightRef.current || !conversation) return;
+    const submitKey = sessionKey;
+    if (inFlightRef.current || !conversation || !submitKey) return;
     const clean = text.trim();
     if (!clean && attachments.length === 0) return;
 
@@ -140,18 +146,22 @@ export function useComposerSubmit({
         attachments.length > 0 ? attachments : undefined,
         intentId,
       );
+      if (activeKeyRef.current !== submitKey) return;
       pendingIntentIdRef.current = null;
       onClearSuccess();
     } catch (err) {
+      if (activeKeyRef.current !== submitKey) return;
       setSendError(err instanceof Error ? err.message : String(err));
     } finally {
-      inFlightRef.current = false;
-      setSubmitting(false);
+      if (activeKeyRef.current === submitKey) {
+        inFlightRef.current = false;
+        setSubmitting(false);
+      }
     }
   };
 
   const queueOfflinePrompt = () => {
-    if (!conversation || inFlightRef.current) return;
+    if (!conversation || !sessionKey || inFlightRef.current) return;
     const clean = text.trim();
     if (!clean) return;
     if (attachments.length > 0) {
@@ -169,16 +179,16 @@ export function useComposerSubmit({
     setSendError(null);
     setOfflineQueues((prev) => ({
       ...prev,
-      [conversation.id]: [...(prev[conversation.id] ?? []), entry],
+      [sessionKey]: [...(prev[sessionKey] ?? []), entry],
     }));
     onClearSuccess();
   };
 
   const cancelOfflinePrompt = (intentId: string) => {
-    if (!conversation) return;
+    if (!sessionKey) return;
     setOfflineQueues((prev) => ({
       ...prev,
-      [conversation.id]: (prev[conversation.id] ?? []).filter((q) => q.intentId !== intentId),
+      [sessionKey]: (prev[sessionKey] ?? []).filter((q) => q.intentId !== intentId),
     }));
   };
 

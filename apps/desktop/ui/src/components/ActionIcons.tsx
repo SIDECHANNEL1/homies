@@ -88,3 +88,50 @@ export function IconTerminal({ size = 13, className }: ActionIconProps) {
     </svg>
   );
 }
+
+export function IconSettings({ size = 16, className }: ActionIconProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 20 20" fill="none" className={className} aria-hidden="true">
+      <path d="M3.5 6h13M3.5 10h13M3.5 14h13" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+      <circle cx="7.2" cy="6" r="1.8" fill="var(--bg-elevated, currentColor)" stroke="currentColor" strokeWidth="1.5" />
+      <circle cx="13" cy="10" r="1.8" fill="var(--bg-elevated, currentColor)" stroke="currentColor" strokeWidth="1.5" />
+      <circle cx="8.8" cy="14" r="1.8" fill="var(--bg-elevated, currentColor)" stroke="currentColor" strokeWidth="1.5" />
+    </svg>
+  );
+}
+
+export function IconRefresh({ size = 14, className }: ActionIconProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 20 20" fill="none" className={className} aria-hidden="true">
+      <path
+        d="M15.8 8.2A6 6 0 0 0 5.1 6.4L3.8 7.8M4.2 11.8a6 6 0 0 0 10.7 1.8l1.3-1.4"
+        stroke="currentColor"
+        strokeWidth="1.55"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <path d="M3.6 4.6v3.3h3.3M16.4 15.4v-3.3h-3.3" stroke="currentColor" strokeWidth="1.55" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+export function IconLink({ size = 14, className }: ActionIconProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 20 20" fill="none" className={className} aria-hidden="true">
+      <path
+        d="M8.4 11.6a3.4 3.4 0 0 0 4.8 0l2.1-2.1a3.4 3.4 0 0 0-4.8-4.8L9.3 5.9M11.6 8.4a3.4 3.4 0 0 0-4.8 0l-2.1 2.1a3.4 3.4 0 1 0 4.8 4.8l1.2-1.2"
+        stroke="currentColor"
+        strokeWidth="1.55"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
+export function IconTrash({ size = 14, className }: ActionIconProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 20 20" fill="none" className={className} aria-hidden="true">
+      <path d="M4.2 5.8h11.6M7.6 5.8V4.4c0-.6.5-1.1 1.1-1.1h2.6c.6 0 1.1.5 1.1 1.1v1.4M6 5.8l.7 9.6c.05.7.65 1.2 1.35 1.2h3.9c.7 0 1.3-.5 1.35-1.2L14 5.8" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}

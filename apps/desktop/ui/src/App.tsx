@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { CallHud } from "./components/CallHud";
 import { CallSheet } from "./components/CallSheet";
 import { CallWindow } from "./components/CallWindow";
@@ -6,120 +6,137 @@ import { ChatTimeline } from "./components/ChatTimeline";
 import { CommandPalette } from "./components/CommandPalette";
 import { ConversationSidebar } from "./components/ConversationSidebar";
 import { FloatingChatWindow } from "./components/FloatingChatWindow";
-import { GatewayManagerModal } from "./components/GatewayManagerModal";
 import { GatewayRail } from "./components/GatewayRail";
-import { InspectorPane } from "./components/InspectorPane";
 import { ImageViewerHost } from "./components/ImageViewer";
+import { InspectorPane } from "./components/InspectorPane";
 import { LockScreen } from "./components/LockScreen";
 import { NewChatModal } from "./components/NewChatModal";
 import { NewGroupModal } from "./components/NewGroupModal";
 import { PersonaEditorModal } from "./components/PersonaEditorModal";
+import { SettingsView } from "./components/SettingsView";
+import { useDetachedCallWindow } from "./hooks/useDetachedCallWindow";
 import { useGlassIslands } from "./hooks/useGlassIslands";
 import { useThemeAndRenderMode } from "./hooks/useThemeAndRenderMode";
 import { useWindowDragRegions } from "./hooks/useWindowDragRegions";
 import type { CoreBridge } from "./ipc/bridge";
 import { useHomiesStore } from "./state/useHomiesStore";
-import { useDetachedCallWindow } from "./hooks/useDetachedCallWindow";
-import { parseCallConversationId, parseFloatingConversationId } from "./utils/windowRoutes";
 import type { CoreCommand, UnifiedConversationSummary } from "./types/core";
-
+import { parseCallConversationId, parseFloatingConversationId } from "./utils/windowRoutes";
 interface AppProps {
   bridge?: CoreBridge;
   floatingConversationId?: string | null;
 }
-
 export function App({ bridge, floatingConversationId }: AppProps) {
   const store = useHomiesStore(bridge);
-  const detachedConvId =
+  const initialDetachedConvId =
     floatingConversationId !== undefined
       ? floatingConversationId
       : parseFloatingConversationId();
-  const isFloatingWindow = detachedConvId !== null;
+  const isFloatingWindow = initialDetachedConvId !== null;
   const callConversationId = parseCallConversationId();
   const [alwaysOnTop, setAlwaysOnTop] = useState(false);
+  const prevInitialDetachedRef = useRef(initialDetachedConvId);
   useWindowDragRegions();
-
   const {
     theme,
     setTheme,
     cycleTheme,
     renderMode,
     toggleRenderMode,
+    motionPreference,
+    setMotionPreference,
+    transparencyPreference,
+    setTransparencyPreference,
+    osReduceTransparency,
     supportsLiquidGlass,
     glassEnvKey,
   } = useThemeAndRenderMode(store.bridge);
-
   const {
-    snapshot, scopeFilter, setScopeFilter, gatewayFilterId, setGatewayFilterId,
+    snapshot, scopeFilter, setScopeFilter, dirtyBoxTab, setDirtyBoxTab,
+    gatewayFilterId, setGatewayFilterId,
     inspectorOpen, setInspectorOpen, inspectorTab, setInspectorTab,
     personaTarget, setPersonaTarget, reasoningExpandedById, toggleReasoningExpanded,
     incomingCall, outgoingCall, activeCall, requestCall, cancelOutgoingCall,
     acceptIncomingCall, declineIncomingCall, endActiveCall, toggleCallMute, toggleCallSpeaker,
-    gatewayManagerOpen, setGatewayManagerOpen, newGroupOpen, setNewGroupOpen,
-    newChatOpen, setNewChatOpen, paletteOpen, setPaletteOpen,
-    searchOpen, setSearchOpen, replyTarget, setReplyTarget,
+    settingsOpen, setSettingsOpen, settingsSection, setSettingsSection, openSettings,
+    lastGatewayTest, clearGatewayTest, lastGatewaySave, clearGatewaySave,
+    newGroupOpen, setNewGroupOpen,
+    newChatOpen, setNewChatOpen, newChatInitialGatewayId, newChatNotice,
+    paletteOpen, setPaletteOpen, searchOpen, setSearchOpen, replyTarget, setReplyTarget,
+    isPendingComposition, createdWindowConvId, resetCreatedWindowConvId,
+    decorateOpenConversation, startShortcutNewChat, startContactDirectChat,
   } = store;
   const submit = store.dispatch;
   const submitStrict = store.dispatchStrict;
-
+  const submitLocal = store.dispatchLocal;
   const dispatch = useCallback(
     async (command: CoreCommand) => {
       await submit(command);
     },
     [submit],
   );
-
+  useEffect(() => {
+    if (prevInitialDetachedRef.current !== initialDetachedConvId) {
+      prevInitialDetachedRef.current = initialDetachedConvId;
+      resetCreatedWindowConvId();
+    }
+  }, [initialDetachedConvId, resetCreatedWindowConvId]);
   const shellActive = Boolean(snapshot) && !snapshot?.locked;
+  const activeDetachedConvId = isFloatingWindow
+    ? (createdWindowConvId ?? initialDetachedConvId)
+    : null;
   const targetConvId = isFloatingWindow
-    ? detachedConvId
+    ? activeDetachedConvId
     : (snapshot?.open_conversation_id ?? null);
-  const openConversation =
+  const rawOpenConversation =
     snapshot?.conversations.find((c) => c.id === targetConvId) ?? null;
+  const openConversation = decorateOpenConversation(rawOpenConversation);
   const showInspector =
     inspectorOpen && (Boolean(openConversation) || inspectorTab === "activity");
   const modalOpen =
-    gatewayManagerOpen || newGroupOpen || newChatOpen || Boolean(personaTarget) || Boolean(incomingCall);
-
+    settingsOpen || newGroupOpen || newChatOpen || Boolean(personaTarget) || Boolean(incomingCall);
   const layoutKey = `${shellActive ? "1" : "0"}:${isFloatingWindow ? "float" : "main"}:${showInspector ? "split" : "std"}:${inspectorTab}:${paletteOpen ? "pal" : ""}:${modalOpen ? "mod" : ""}:${activeCall || outgoingCall ? "call" : ""}`;
   useGlassIslands(store.bridge, theme, renderMode, layoutKey, glassEnvKey);
-
   const { detached: callDetached, open: openDetachedCall } = useDetachedCallWindow({
     incomingCall,
     openCallWindow: store.openCallWindow,
   });
-
-
   useEffect(() => {
-    if (!shellActive || detachedConvId === null) return;
-    if (snapshot?.open_conversation_id !== detachedConvId) {
-      void dispatch({ command: "open_conversation", conversation_id: detachedConvId });
+    if (!shellActive || activeDetachedConvId === null || isPendingComposition) return;
+    if (snapshot?.open_conversation_id !== activeDetachedConvId) {
+      void dispatch({ command: "open_conversation", conversation_id: activeDetachedConvId });
     }
-  }, [shellActive, detachedConvId, snapshot?.open_conversation_id, dispatch]);
-
-  useEffect(() => {
+  }, [shellActive, activeDetachedConvId, isPendingComposition, snapshot?.open_conversation_id, dispatch]);
+  useLayoutEffect(() => {
     if (!shellActive) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
       const key = e.key.toLowerCase();
-      if (mod && key === "k") {
+      if (e.defaultPrevented || settingsOpen) return;
+      if (mod && !e.altKey && key === "," && !isFloatingWindow && !modalOpen) {
+        e.preventDefault();
+        setPaletteOpen(false);
+        openSettings();
+      } else if (mod && !e.altKey && key === "k") {
         e.preventDefault();
         setPaletteOpen((v) => !v);
-      } else if (mod && key === "f") {
+      } else if (mod && !e.altKey && key === "f") {
         e.preventDefault();
         setSearchOpen(true);
-      } else if (mod && key === "i" && !isFloatingWindow) {
+      } else if (mod && !e.altKey && key === "i" && !isFloatingWindow) {
         e.preventDefault();
         setInspectorOpen((v) => !v);
-      } else if (mod && key === "n" && e.shiftKey && !isFloatingWindow) {
+      } else if (mod && !e.altKey && key === "n" && e.shiftKey && !isFloatingWindow) {
         e.preventDefault();
-        setNewGroupOpen(true);
-      } else if (mod && key === "n" && !isFloatingWindow) {
+        if (!e.repeat) setNewGroupOpen(true);
+      } else if (mod && !e.altKey && !e.shiftKey && key === "n") {
         e.preventDefault();
-        setNewChatOpen(true);
+        if (e.repeat || modalOpen || paletteOpen) return;
+        startShortcutNewChat(isFloatingWindow ? activeDetachedConvId : undefined);
       } else if (e.key === "Escape") {
         if (paletteOpen) setPaletteOpen(false);
         else if (personaTarget) setPersonaTarget(null);
-        else if (gatewayManagerOpen) setGatewayManagerOpen(false);
+
         else if (newGroupOpen) setNewGroupOpen(false);
         else if (newChatOpen) setNewChatOpen(false);
         else if (searchOpen) setSearchOpen(false);
@@ -128,11 +145,11 @@ export function App({ bridge, floatingConversationId }: AppProps) {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
-    shellActive, isFloatingWindow, paletteOpen, personaTarget, gatewayManagerOpen,
-    newGroupOpen, newChatOpen, searchOpen, setPaletteOpen, setPersonaTarget,
-    setSearchOpen, setInspectorOpen, setGatewayManagerOpen, setNewGroupOpen, setNewChatOpen,
+    shellActive, isFloatingWindow, modalOpen, activeDetachedConvId, startShortcutNewChat,
+    paletteOpen, personaTarget, settingsOpen, newGroupOpen, newChatOpen, searchOpen,
+    setPaletteOpen, setPersonaTarget, setSearchOpen, setInspectorOpen,
+    setSettingsOpen, openSettings, setNewGroupOpen, setNewChatOpen,
   ]);
-
   if (!snapshot) {
     return (
       <main className="gate-screen" aria-label="Loading Homies">
@@ -146,48 +163,43 @@ export function App({ bridge, floatingConversationId }: AppProps) {
       </main>
     );
   }
-
   if (snapshot.locked) {
     return <LockScreen onDispatch={dispatch} />;
   }
-
   const handlePopOut = (conversationId: string, title: string) => {
     void store.openChatWindow(conversationId, title);
   };
-
   const handleToggleAlwaysOnTop = () => {
     const next = !alwaysOnTop;
     setAlwaysOnTop(next);
     void store.setWindowAlwaysOnTop(next);
   };
-
   const handleStartCall = (conv: UnifiedConversationSummary) => {
     void openDetachedCall(conv.id, conv.title);
     void requestCall(conv);
   };
-
   const handleOpenActivity = () => {
     setInspectorTab("activity");
     setInspectorOpen(true);
   };
-
   const activityCount =
     snapshot.open_subagents.length + snapshot.conversations.filter((c) => c.working).length;
-
   const personaGateway = personaTarget
     ? snapshot.gateways.find((g) => g.gateway_id === personaTarget.gatewayId) ?? null
     : null;
-
   if (callConversationId) {
     return <CallWindow conversationId={callConversationId} />;
   }
-
-  if (isFloatingWindow) {
+  if (isFloatingWindow && activeDetachedConvId !== null) {
     return (
       <FloatingChatWindow
         snapshot={snapshot}
-        targetConvId={detachedConvId}
+        targetConvId={activeDetachedConvId}
         openConversation={openConversation}
+        isPendingComposition={isPendingComposition}
+        newChatOpen={newChatOpen}
+        newChatInitialGatewayId={newChatInitialGatewayId}
+        newChatNotice={newChatNotice}
         replyTarget={replyTarget}
         reasoningExpandedById={reasoningExpandedById}
         searchOpen={searchOpen}
@@ -196,6 +208,7 @@ export function App({ bridge, floatingConversationId }: AppProps) {
         activeCall={activeCall}
         outgoingCall={outgoingCall}
         incomingCall={incomingCall}
+        onCloseNewChat={() => setNewChatOpen(false)}
         onToggleReasoning={toggleReasoningExpanded}
         onSetReplyTarget={setReplyTarget}
         onOpenSearch={() => setSearchOpen(true)}
@@ -215,7 +228,13 @@ export function App({ bridge, floatingConversationId }: AppProps) {
       />
     );
   }
-
+  const activeContactTarget =
+    openConversation?.kind === "direct"
+      ? {
+          gatewayId: openConversation.gateway_id,
+          profile: openConversation.profile ?? "default",
+        }
+      : null;
   return (
     <div className="homies-root">
       {snapshot.salvaged_from_corruption && (
@@ -226,7 +245,6 @@ export function App({ bridge, floatingConversationId }: AppProps) {
           </span>
         </div>
       )}
-
       <div className={showInspector ? "homies-shell mode-split" : "homies-shell"}>
         <div className="rail-column">
           <GatewayRail
@@ -241,37 +259,42 @@ export function App({ bridge, floatingConversationId }: AppProps) {
             onToggleRenderMode={toggleRenderMode}
             onSelectScope={setScopeFilter}
             onSelectGatewayFilter={setGatewayFilterId}
-            onOpenGateways={() => setGatewayManagerOpen(true)}
+            onOpenGateways={() => openSettings("gateways")}
+            onOpenSettings={() => openSettings()}
+            settingsOpen={settingsOpen}
             onOpenNewGroup={() => setNewGroupOpen(true)}
             onDispatch={dispatch}
           />
         </div>
-
         <ConversationSidebar
           conversations={snapshot.conversations}
           gateways={snapshot.gateways}
           scopeFilter={scopeFilter}
+          dirtyBoxTab={dirtyBoxTab}
+          onSelectDirtyBoxTab={setDirtyBoxTab}
           gatewayFilterId={gatewayFilterId}
           openConversationId={openConversation?.id ?? null}
           theme={theme}
+          activeContactTarget={activeContactTarget}
           onClearGatewayFilter={() => setGatewayFilterId(null)}
           onOpenPalette={() => setPaletteOpen(true)}
           onOpenNewChat={() => setNewChatOpen(true)}
           onOpenNewGroup={() => setNewGroupOpen(true)}
+          onOpenGateways={() => openSettings("gateways")}
+          onStartContactChat={startContactDirectChat}
           onStartCall={handleStartCall}
           onPopOutChat={handlePopOut}
           onDispatch={dispatch}
         />
-
         <ChatTimeline
           conversation={openConversation}
           gateways={snapshot.gateways}
-          messages={snapshot.open_messages}
-          hasMoreHistory={snapshot.open_has_more}
-          streamingThinking={snapshot.open_streaming_thinking}
-          streamingText={snapshot.open_streaming_text}
-          toolEvents={snapshot.open_tool_events}
-          waitingItems={snapshot.waiting_items}
+          messages={isPendingComposition ? [] : snapshot.open_messages}
+          hasMoreHistory={isPendingComposition ? false : snapshot.open_has_more}
+          streamingThinking={isPendingComposition ? "" : snapshot.open_streaming_thinking}
+          streamingText={isPendingComposition ? "" : snapshot.open_streaming_text}
+          toolEvents={isPendingComposition ? [] : snapshot.open_tool_events}
+          waitingItems={isPendingComposition ? [] : snapshot.waiting_items}
           replyTarget={replyTarget}
           reasoningExpandedById={reasoningExpandedById}
           onToggleReasoning={toggleReasoningExpanded}
@@ -293,7 +316,6 @@ export function App({ bridge, floatingConversationId }: AppProps) {
           onDispatchStrict={submitStrict}
           onRespondWaiting={submitStrict}
         />
-
         {showInspector && (
           <InspectorPane
             conversation={openConversation}
@@ -313,7 +335,6 @@ export function App({ bridge, floatingConversationId }: AppProps) {
           />
         )}
       </div>
-
       {!callDetached && (
         <>
           <CallHud
@@ -324,7 +345,6 @@ export function App({ bridge, floatingConversationId }: AppProps) {
             onEnd={() => void endActiveCall()}
             onCancelOutgoing={cancelOutgoingCall}
           />
-
           <CallSheet
             call={incomingCall}
             onAccept={() => void acceptIncomingCall()}
@@ -332,9 +352,7 @@ export function App({ bridge, floatingConversationId }: AppProps) {
           />
         </>
       )}
-
       <ImageViewerHost />
-
       <PersonaEditorModal
         open={Boolean(personaTarget)}
         gateway={personaGateway}
@@ -342,14 +360,28 @@ export function App({ bridge, floatingConversationId }: AppProps) {
         onClose={() => setPersonaTarget(null)}
         onDispatch={submitStrict}
       />
-
-      <GatewayManagerModal
-        open={gatewayManagerOpen}
+      <SettingsView
+        open={settingsOpen}
+        section={settingsSection}
+        onSelectSection={setSettingsSection}
         gateways={snapshot.gateways}
-        onClose={() => setGatewayManagerOpen(false)}
-        onDispatch={dispatch}
+        theme={theme}
+        renderMode={renderMode}
+        supportsLiquidGlass={supportsLiquidGlass}
+        motionPreference={motionPreference}
+        transparencyPreference={transparencyPreference}
+        osReduceTransparency={osReduceTransparency}
+        lastGatewayTest={lastGatewayTest}
+        lastGatewaySave={lastGatewaySave}
+        onClearGatewayTest={clearGatewayTest}
+        onClearGatewaySave={clearGatewaySave}
+        onSelectTheme={setTheme}
+        onToggleRenderMode={toggleRenderMode}
+        onChangeMotionPreference={setMotionPreference}
+        onChangeTransparencyPreference={setTransparencyPreference}
+        onClose={() => setSettingsOpen(false)}
+        onDispatchLocal={submitLocal}
       />
-
       <NewGroupModal
         open={newGroupOpen}
         gateways={snapshot.gateways}
@@ -357,32 +389,34 @@ export function App({ bridge, floatingConversationId }: AppProps) {
         onClose={() => setNewGroupOpen(false)}
         onDispatch={dispatch}
       />
-
       <NewChatModal
         open={newChatOpen}
         gateways={snapshot.gateways}
+        initialGatewayId={newChatInitialGatewayId}
+        notice={newChatNotice}
         onClose={() => setNewChatOpen(false)}
         onDispatch={submitStrict}
       />
-
       <CommandPalette
         open={paletteOpen}
         conversations={snapshot.conversations}
         gateways={snapshot.gateways}
         theme={theme}
         supportsLiquidGlass={supportsLiquidGlass}
-        canEditPersona={openConversation?.kind === "direct"}
+        canEditPersona={openConversation?.kind === "direct" && !isPendingComposition}
         onSelectTheme={setTheme}
         onClose={() => setPaletteOpen(false)}
         onOpenConversation={(id) =>
           void dispatch({ command: "open_conversation", conversation_id: id })
         }
-        onOpenGateways={() => setGatewayManagerOpen(true)}
+        onOpenGateways={() => openSettings("gateways")}
+        onOpenSettings={() => openSettings()}
+        onOpenAppearance={() => openSettings("appearance")}
         onOpenNewGroup={() => setNewGroupOpen(true)}
         onOpenNewChat={() => setNewChatOpen(true)}
         onOpenActivity={handleOpenActivity}
         onEditPersona={
-          openConversation?.kind === "direct"
+          openConversation?.kind === "direct" && !isPendingComposition
             ? () =>
                 setPersonaTarget({
                   gatewayId: openConversation.gateway_id,

@@ -38,6 +38,7 @@ export interface GlassEnvironment {
 export interface CoreBridge {
   getSnapshot(): Promise<AppStateSnapshot>;
   dispatch(command: CoreCommand): Promise<void>;
+  resolveSessionCreate?(intentId: string): Promise<string | null>;
   subscribe(listener: (event: CoreEvent) => void): () => void;
   readIdentityFile?(
     gatewayId: string,
@@ -83,6 +84,11 @@ class TauriCoreBridge implements CoreBridge {
   async dispatch(command: CoreCommand): Promise<void> {
     const { invoke } = await import("@tauri-apps/api/core");
     await invoke<void>("homies_dispatch", { command });
+  }
+
+  async resolveSessionCreate(intentId: string): Promise<string | null> {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<string | null>("homies_resolve_session_create", { intentId });
   }
 
   async readIdentityFile(

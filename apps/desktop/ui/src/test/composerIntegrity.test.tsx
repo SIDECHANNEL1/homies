@@ -240,8 +240,9 @@ describe("NewChatModal and ConversationSidebar session controls", () => {
     await waitFor(() => expect(screen.getByRole("button", { name: "Start chat" })).toBeEnabled());
   });
 
-  it("ConversationSidebar exposes show-hidden filter, archive, group rename, and local pin", () => {
+  it("ConversationSidebar exposes show-hidden filter, archive, group rename, and merged mode switch", () => {
     const onDispatch = vi.fn().mockResolvedValue(undefined);
+    const onSelectDirtyBoxTab = vi.fn();
     const activeConv = makeConversation({ id: "room:ops", kind: "group", title: "Ops", room_id: "ops" });
     const archivedConv = makeConversation({ id: "dm:gw-local:old", title: "Archived Chat", is_archived: true });
 
@@ -249,17 +250,20 @@ describe("NewChatModal and ConversationSidebar session controls", () => {
       <ConversationSidebar
         conversations={[activeConv, archivedConv]}
         gateways={[makeGateway()]}
-        scopeFilter="all"
-        gatewayFilterId={null}
+        scopeFilter="dirty_box"
+        dirtyBoxTab="chats"
+        onSelectDirtyBoxTab={onSelectDirtyBoxTab}
         openConversationId="room:ops"
         theme="dark"
-        onClearGatewayFilter={vi.fn()}
         onOpenPalette={vi.fn()}
         onOpenNewChat={vi.fn()}
         onOpenNewGroup={vi.fn()}
         onDispatch={onDispatch}
       />,
     );
+
+    fireEvent.click(screen.getByRole("tab", { name: "Homies" }));
+    expect(onSelectDirtyBoxTab).toHaveBeenCalledWith("homies");
 
     expect(screen.queryByText("Archived Chat")).not.toBeInTheDocument();
     fireEvent.click(screen.getByLabelText("Show hidden conversations"));
