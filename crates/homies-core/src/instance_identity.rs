@@ -155,6 +155,7 @@ impl AppState {
         self.ingest_discovered_sessions_with_mode(gateway_id, discovered, previews, false)
     }
 
+    #[cfg(test)]
     pub(crate) fn ingest_discovered_sessions(
         &mut self,
         gateway_id: &str,

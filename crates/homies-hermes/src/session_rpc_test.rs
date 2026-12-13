@@ -1,17 +1,23 @@
 //! Unit and loopback WebSocket tests for `session.create` and `session.interrupt`.
 
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{accept_hdr_async, WebSocketStream};
 
 use super::*;
 use crate::auth::{GatewayCredentials, GatewayHttpClient, WsAuth};
 use crate::client::GatewayClient;
 use crate::protocol::{IncomingFrame, RpcResponse};
 use crate::registry::AgentEndpoint;
+
+type RecordedCalls = Arc<Mutex<Vec<(String, Value)>>>;
 
 fn runtime_with(sources: Vec<&str>, parameters: Vec<&str>) -> RuntimeDescription {
     RuntimeDescription {
@@ -22,6 +28,109 @@ fn runtime_with(sources: Vec<&str>, parameters: Vec<&str>) -> RuntimeDescription
         }),
         ..Default::default()
     }
+}
+
+async fn accept_gateway_ws(
+    listener: &TcpListener,
+    session_authority: bool,
+) -> WebSocketStream<TcpStream> {
+    let (stream, _) = listener.accept().await.unwrap();
+    // Echo the client's requested subprotocol, as a real Hermes gateway does.
+    let mut ws = accept_hdr_async(stream, |req: &Request, mut resp: Response| {
+        let first = req
+            .headers()
+            .get("sec-websocket-protocol")
+            .and_then(|h| h.to_str().ok())
+            .and_then(|v| v.split(',').next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(Ok(hv)) = first.map(str::parse) {
+            resp.headers_mut().insert("sec-websocket-protocol", hv);
+        }
+        Ok(resp)
+    })
+    .await
+    .unwrap();
+    let ready = json!({
+        "jsonrpc": "2.0", "method": "gateway.ready",
+        "params": {"session_authority": session_authority}
+    });
+    let msg = Message::Text(format!("{ready}\n").into());
+    ws.send(msg).await.unwrap();
+    ws
+}
+
+async fn connect_gateway(addr: SocketAddr) -> GatewayConnection {
+    let ep = AgentEndpoint::new("gw", "GW", format!("http://{addr}"));
+    let http = GatewayHttpClient::new(ep, GatewayCredentials::default()).unwrap();
+    let auth = WsAuth::Token(String::new());
+    GatewayClient::new()
+        .unwrap()
+        .connect_with_http(&http, &auth)
+        .await
+        .unwrap()
+}
+
+async fn spawn_recording_gateway(
+    session_authority: bool,
+    expected_calls: usize,
+    first_sid: &'static str,
+) -> (SocketAddr, RecordedCalls, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let calls: RecordedCalls = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&calls);
+    let server = tokio::spawn(async move {
+        let mut ws = accept_gateway_ws(&listener, session_authority).await;
+        let mut handled = 0usize;
+        while let Some(Ok(Message::Text(txt))) = ws.next().await {
+            for frame in crate::protocol::parse_ndjson_frames(&txt).unwrap() {
+                if let IncomingFrame::ServerRequest(req) = frame {
+                    let params = req.params.clone().unwrap_or(Value::Null);
+                    let forbidden = if session_authority {
+                        "idempotency_key"
+                    } else {
+                        "request_id"
+                    };
+                    if req.method == "session.create" && params.get(forbidden).is_some() {
+                        let err = json!({
+                            "jsonrpc": "2.0", "id": req.id,
+                            "error": {"code": 4000, "message": "extra_forbidden"}
+                        });
+                        let msg = Message::Text(format!("{err}\n").into());
+                        ws.send(msg).await.unwrap();
+                        continue;
+                    }
+                    recorded.lock().unwrap().push((req.method.clone(), params));
+                    if expected_calls == 0 {
+                        let _ = ws.send(Message::Close(None)).await;
+                        return;
+                    }
+                    handled += 1;
+                    let sid = if handled == 1 {
+                        first_sid.to_string()
+                    } else {
+                        format!("rt-{handled}")
+                    };
+                    let result = match req.method.as_str() {
+                        "session.create" => json!({"session_id": sid, "stored_session_id": null}),
+                        "config.set" | "session.interrupt" => json!({"ok": true}),
+                        "session.transcript" => json!({
+                            "items": [{"row_id": 1, "role": "user", "text": "hi"}],
+                            "next_cursor": "cur-2", "has_more": true
+                        }),
+                        other => panic!("unexpected rpc {other}"),
+                    };
+                    let resp = RpcResponse::ok(req.id, result).to_ndjson_line().unwrap();
+                    ws.send(Message::Text(resp.into())).await.unwrap();
+                    if handled == expected_calls {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    (addr, calls, server)
 }
 
 #[test]
@@ -444,4 +553,50 @@ async fn session_create_non_authority_without_metadata_uses_idempotency_key_over
         log[1].1,
         json!({"source": "gui", "title": "Quick Chat", "profile": "yumeko", "model": "gpt-5"})
     );
+}
+
+#[test]
+fn session_transcript_params_handle_profile_cursor_and_limit() {
+    assert_eq!(
+        build_session_transcript_params("s-1", Some("cur-9"), Some(50), Some(" yumeko ")),
+        json!({"session_id": "s-1", "cursor": "cur-9", "limit": 50, "profile": "yumeko"})
+    );
+    assert_eq!(
+        build_session_transcript_params("s-1", Some("  "), None, Some("   ")),
+        json!({"session_id": "s-1"})
+    );
+}
+
+#[tokio::test]
+async fn session_transcript_and_with_profile_serialize_over_ws() {
+    let (addr, calls, server) = spawn_recording_gateway(true, 3, "rt-1").await;
+    let conn = connect_gateway(addr).await;
+    let p1 = conn
+        .session_transcript("s-legacy", Some("c-1"), Some(20))
+        .await
+        .unwrap();
+    assert_eq!(p1.items.len(), 1);
+    assert_eq!(p1.next_cursor.as_deref(), Some("cur-2"));
+    assert!(p1.has_more);
+    let p2 = conn
+        .session_transcript_with_profile("s-prof", Some("c-2"), Some(50), Some(" work "))
+        .await;
+    assert_eq!(p2.unwrap().items.len(), 1);
+    let p3 = conn
+        .session_transcript_with_profile("s-blank", None, Some(10), Some("  "))
+        .await;
+    assert!(p3.is_ok());
+    conn.close().await.unwrap();
+    server.await.unwrap();
+    let log = calls.lock().unwrap();
+    assert_eq!(log.len(), 3);
+    assert_eq!(log[0].0, "session.transcript");
+    assert_eq!(
+        log[0].1,
+        json!({"session_id": "s-legacy", "cursor": "c-1", "limit": 20})
+    );
+    let want1 = json!({"session_id": "s-prof", "cursor": "c-2", "limit": 50, "profile": "work"});
+    assert_eq!(log[1], ("session.transcript".to_string(), want1));
+    assert_eq!(log[2].0, "session.transcript");
+    assert_eq!(log[2].1, json!({"session_id": "s-blank", "limit": 10}));
 }

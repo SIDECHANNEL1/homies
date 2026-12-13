@@ -1,6 +1,6 @@
 //! Canonical 1:1 session, prompt, approval, clarify, and subagent RPC methods.
 
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 use crate::client::GatewayConnection;
 use crate::error::{HermesError, Result};
@@ -87,6 +87,26 @@ pub fn build_session_interrupt_params(
     let mut params = json!({ "session_id": session_id });
     if session_authority {
         params["execution_generation"] = Value::from(execution_generation);
+    }
+    if let Some(p) = profile.map(str::trim).filter(|s| !s.is_empty()) {
+        params["profile"] = Value::String(p.to_string());
+    }
+    params
+}
+
+/// Build contract-conforming `session.transcript` parameters, forwarding `profile` when provided.
+pub fn build_session_transcript_params(
+    session_id: &str,
+    cursor: Option<&str>,
+    limit: Option<u32>,
+    profile: Option<&str>,
+) -> Value {
+    let mut params = json!({ "session_id": session_id });
+    if let Some(cur) = cursor.map(str::trim).filter(|s| !s.is_empty()) {
+        params["cursor"] = Value::String(cur.to_string());
+    }
+    if let Some(lim) = limit {
+        params["limit"] = Value::from(lim);
     }
     if let Some(p) = profile.map(str::trim).filter(|s| !s.is_empty()) {
         params["profile"] = Value::String(p.to_string());
@@ -339,20 +359,20 @@ impl GatewayConnection {
         cursor: Option<&str>,
         limit: Option<u32>,
     ) -> Result<TranscriptPage> {
-        let mut params = Map::new();
-        params.insert(
-            "session_id".to_string(),
-            Value::String(session_id.to_string()),
-        );
-        if let Some(cur) = cursor.map(str::trim).filter(|s| !s.is_empty()) {
-            params.insert("cursor".to_string(), Value::String(cur.to_string()));
-        }
-        if let Some(lim) = limit {
-            params.insert("limit".to_string(), Value::from(lim));
-        }
-        let value = self
-            .call_rpc("session.transcript", Some(Value::Object(params)))
-            .await?;
+        self.session_transcript_with_profile(session_id, cursor, limit, None)
+            .await
+    }
+
+    /// Fetch a `session.transcript` page, passing `profile` when non-empty.
+    pub async fn session_transcript_with_profile(
+        &self,
+        session_id: &str,
+        cursor: Option<&str>,
+        limit: Option<u32>,
+        profile: Option<&str>,
+    ) -> Result<TranscriptPage> {
+        let params = build_session_transcript_params(session_id, cursor, limit, profile);
+        let value = self.call_rpc("session.transcript", Some(params)).await?;
         let encoded_len = serde_json::to_vec(&value).map(|b| b.len()).unwrap_or(0);
         if encoded_len > MAX_TRANSCRIPT_PAGE_BYTES {
             return Err(HermesError::Protocol(format!(

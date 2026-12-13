@@ -9,11 +9,14 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use homies_hermes::SessionListRow;
+#[cfg(test)]
 use serde_json::Value;
 
 use crate::engine::HomiesEngine;
 use crate::error::CoreResult;
-use crate::instance_identity::{direct_conversation_key, same_backend, KeyMigration};
+#[cfg(test)]
+use crate::instance_identity::KeyMigration;
+use crate::instance_identity::{direct_conversation_key, same_backend};
 use crate::message_merge::upsert_message;
 use crate::session_discovery::{durable_session_id, DiscoveredSession};
 use crate::state::{AppState, DirectChatRecord};
@@ -173,6 +176,7 @@ impl AppState {
         changed
     }
 
+    #[cfg(test)]
     pub(crate) fn apply_gateway_discovery(
         &mut self,
         gateway_id: &str,
