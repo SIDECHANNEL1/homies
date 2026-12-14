@@ -60,6 +60,13 @@ interface ChatTimelineProps {
   onRespondWaiting?: (command: CoreCommand) => Promise<void>;
 }
 
+// Bottom padding inside the scroll content; its growth is not prepended history.
+function bottomInsetOf(el: HTMLElement): number {
+  const inner = el.querySelector<HTMLElement>(".timeline-messages-inner");
+  if (!inner) return 0;
+  const parsed = Number.parseFloat(getComputedStyle(inner).paddingBottom);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
 export function ChatTimeline({
   conversation,
   gateways = [],
@@ -104,6 +111,7 @@ export function ChatTimeline({
   const pendingAnchorRef = useRef<{
     scrollHeight: number;
     scrollTop: number;
+    bottomInset: number;
     firstId: string | null;
   } | null>(null);
   const prevConvIdRef = useRef<string | null>(conversation?.id ?? null);
@@ -145,7 +153,9 @@ export function ChatTimeline({
 
     const anchor = pendingAnchorRef.current;
     if (anchor && firstMsgId !== anchor.firstId) {
-      el.scrollTop = anchor.scrollTop + Math.max(0, el.scrollHeight - anchor.scrollHeight);
+      const prepended =
+        el.scrollHeight - anchor.scrollHeight - (bottomInsetOf(el) - anchor.bottomInset);
+      el.scrollTop = anchor.scrollTop + Math.max(0, prepended);
       pendingAnchorRef.current = null;
       loadingOlderRef.current = false;
       setLoadingOlder(false);
@@ -182,6 +192,7 @@ export function ChatTimeline({
       pendingAnchorRef.current = {
         scrollHeight: el.scrollHeight,
         scrollTop: el.scrollTop,
+        bottomInset: bottomInsetOf(el),
         firstId: firstMsgId,
       };
       void onDispatch({

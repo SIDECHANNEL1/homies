@@ -28,10 +28,10 @@
   backdrop-filter: blur(20px) saturate(1.36);
 }
 
+/* Native mode: no CSS backdrop-filter here. The native glass provides the
+   blur, and the global native-mode suppression in tokens.css must win. */
 :root[data-render-mode="native"] .timeline-composer-dock .composer-island::before {
   background: var(--chrome-scrim-soft);
-  -webkit-backdrop-filter: blur(14px) saturate(1.18) !important;
-  backdrop-filter: blur(14px) saturate(1.18) !important;
 }
 
 :root[data-reduce-transparency="true"] .timeline-composer-dock .composer-island::before,
