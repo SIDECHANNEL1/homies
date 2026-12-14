@@ -215,3 +215,69 @@ pub(crate) fn retry_plan_for_session_create_mismatch(
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standalone_plan_uses_idempotency_key_or_omits_blank_id() {
+        let plan = build_standalone_session_create_params(
+            Some(" uuid-42 "),
+            Some(" Direct "),
+            Some("yumeko"),
+            Some("gpt-5"),
+            Some("high"),
+            false,
+        );
+        assert_eq!(
+            plan.params,
+            json!({
+                "source": "gui", "idempotency_key": "uuid-42",
+                "title": "Direct", "profile": "yumeko", "model": "gpt-5",
+                "reasoning_effort": "high",
+            })
+        );
+        assert!(plan.params.get("request_id").is_none());
+        assert_eq!(plan.deferred_reasoning, None);
+
+        for empty_id in [Some("   "), None] {
+            let omitted = build_standalone_session_create_params(
+                empty_id,
+                Some("Untitled"),
+                Some("yumeko"),
+                Some("gpt-5"),
+                None,
+                false,
+            );
+            assert_eq!(
+                omitted.params,
+                json!({
+                    "source": "gui", "title": "Untitled", "profile": "yumeko", "model": "gpt-5",
+                })
+            );
+            assert!(omitted.params.get("idempotency_key").is_none());
+            assert!(omitted.params.get("request_id").is_none());
+        }
+    }
+
+    #[test]
+    fn canonical_plan_omits_blank_id() {
+        let plan = build_session_create_params(
+            None,
+            Some("   "),
+            Some("Untitled"),
+            Some("yumeko"),
+            Some("gpt-5"),
+            None,
+        );
+        assert_eq!(
+            plan.params,
+            json!({
+                "source": "gui", "title": "Untitled", "profile": "yumeko", "model": "gpt-5",
+            })
+        );
+        assert!(plan.params.get("request_id").is_none());
+        assert!(plan.params.get("idempotency_key").is_none());
+    }
+}
