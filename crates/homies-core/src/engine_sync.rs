@@ -137,11 +137,13 @@ impl HomiesEngine {
                 let st = self.state.read().await;
                 if let Some(gw) = st.gateways.get(gateway_id) {
                     for (id, owner) in owners {
-                        if gw
-                            .hosted_room_owners
-                            .get(id)
-                            .is_some_and(|old| old != owner)
-                        {
+                        // A previously stored owner that differs, or no stored owner
+                        // at all, is unverified on an incomplete catalog.
+                        let unverified = match gw.hosted_room_owners.get(id) {
+                            Some(old) => old != owner,
+                            None => true,
+                        };
+                        if unverified {
                             *owner = HostedRoomOwner::Ambiguous;
                         }
                     }

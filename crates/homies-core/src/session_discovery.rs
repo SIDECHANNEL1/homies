@@ -121,10 +121,17 @@ pub fn merge_discovered_sessions(
                     (Some(prev), Some(curr)) if prev != curr => {
                         ambiguous_profiles.insert(sid.clone());
                         existing.profile = None;
+                        // The runtime id may belong to either conflicting profile;
+                        // it must not be installed on a chat of unknown profile.
+                        existing.runtime_session_id = None;
                     }
                     _ => {}
                 }
-                if existing.runtime_session_id.is_none() && !raw_sid.is_empty() && raw_sid != sid {
+                if !ambiguous_profiles.contains(&sid)
+                    && existing.runtime_session_id.is_none()
+                    && !raw_sid.is_empty()
+                    && raw_sid != sid
+                {
                     existing.runtime_session_id = Some(raw_sid.clone());
                 }
             } else {

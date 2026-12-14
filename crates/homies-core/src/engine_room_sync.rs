@@ -194,6 +194,24 @@ impl HomiesEngine {
         let Some(room) = room_meta else {
             return Ok(());
         };
+        // Room log sequences are per owning profile: when the owner changed since the
+        // cached messages/cursor were accumulated, drop them instead of resuming the
+        // previous owner's cursor against the new owner's log.
+        if room.transport == RoomTransportKind::HostRpc {
+            let route = self
+                .hosted_room_profile(&room.primary_gateway_id, &room.room_id)
+                .await?;
+            let mut st = self.state.write().await;
+            let stale = st
+                .room_log_profiles
+                .get(conv_id)
+                .is_some_and(|prev| prev != &route);
+            if stale {
+                st.room_messages.remove(conv_id);
+                st.room_cursors.remove(conv_id);
+            }
+            st.room_log_profiles.insert(conv_id.to_string(), route);
+        }
         let initial_since = self
             .state
             .read()

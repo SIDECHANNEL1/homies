@@ -13,8 +13,8 @@ use crate::error::{CoreError, CoreResult};
 use crate::instance_identity::direct_conversation_key;
 use crate::state::DirectChatRecord;
 use crate::store_intents::{
-    classify_mutation_rpc_failure, validate_session_create_binding, OutboundIntent,
-    OutboundIntentKind, OutboundIntentPayload, OutboundIntentStatus,
+    classify_mutation_rpc_failure, validate_direct_send_binding, validate_session_create_binding,
+    OutboundIntent, OutboundIntentKind, OutboundIntentPayload, OutboundIntentStatus,
 };
 
 /// Inputs for dispatching a 1:1 or group message through [`HomiesEngine`].
@@ -293,15 +293,19 @@ impl HomiesEngine {
                 .read()
                 .await
                 .resolve_direct_id(&record.conversation_id);
-            if record.kind != OutboundIntentKind::DirectSend
-                || existing_conv != conv_id
-                || record.payload.text != clean
-                || (input.attachments.is_empty() != record.payload.attachments.is_empty())
-            {
+            if existing_conv != conv_id {
                 return Err(CoreError::InvalidCommand(
                     "intent_id is already bound to a different target or message".into(),
                 ));
             }
+            let decoded = crate::attachments::decode_attachments(input.attachments)?;
+            validate_direct_send_binding(
+                &record,
+                clean,
+                &norm_opt(input.model),
+                &norm_opt(input.reasoning_effort),
+                &decoded,
+            )?;
             return match record.payload.status {
                 OutboundIntentStatus::Queued
                 | OutboundIntentStatus::Admitted

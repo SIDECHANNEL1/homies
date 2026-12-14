@@ -109,14 +109,9 @@ impl HomiesEngine {
                 "turn produced partial side effects; start a new prompt to retry".into(),
             ));
         }
-        if intent.payload.failure_retryable == Some(false) {
-            return Err(CoreError::InvalidCommand(
-                intent
-                    .payload
-                    .failure_reason
-                    .unwrap_or_else(|| "submission cannot be safely retried".into()),
-            ));
-        }
+        // `failure_retryable == Some(false)` is not rejected up front: a stored
+        // receipt may still settle the intent, so reconciliation below runs first
+        // and the retryable check after it rejects whatever remains unsettled.
         if intent.payload.wire_id.trim().is_empty() {
             return Err(CoreError::InvalidCommand(
                 "submission cannot be retried without a stable idempotency key".into(),
@@ -188,13 +183,18 @@ impl HomiesEngine {
         adm_id: &str,
         receipt: PromptReceipt,
     ) -> CoreResult<()> {
+        if let Some(adm) = receipt.admission_id.clone() {
+            intent.payload.admission_id = Some(adm);
+        }
         if let Some(durable_sid) = receipt.session_id.as_deref() {
             intent.conversation_id = self
                 .adopt_admission_session(&target.conversation_id, &target.gateway_id, durable_sid)
                 .await?;
         }
+        // Apply the receipt to the post-adoption key: adoption may have moved the
+        // chat record off `target.conversation_id` onto the durable session key.
         let partial = self
-            .apply_receipt_to_chat(&target.conversation_id, intent, &receipt)
+            .apply_receipt_to_chat(&intent.conversation_id.clone(), intent, &receipt)
             .await;
 
         match receipt.outcome {

@@ -95,9 +95,14 @@ pub struct OutboundIntentPayload {
     /// Optional group thread id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
-    /// Optional profile override for session creation or direct sends.
+    /// Optional profile override for session creation or direct sends; for group sends,
+    /// the profile route the send was attempted on once `profile_bound` is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    /// True when `profile` records the exact route a group send was attempted on, so a
+    /// retry verifies and resends on that route instead of the room's current owner.
+    #[serde(default)]
+    pub profile_bound: bool,
     /// Optional model override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -299,6 +304,38 @@ pub(crate) fn validate_session_create_binding(
     {
         return Err(CoreError::InvalidCommand(
             "intent_id is already bound to different session.create parameters".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Reject a reused direct-send `intent_id` whose text, model, reasoning effort, or
+/// attachment identity differs from the stored intent. Attachments are compared as
+/// decoded `(name, mime, byte length)` triples, matching what `store_attachments`
+/// persisted into the intent's [`AttachmentView`]s.
+pub(crate) fn validate_direct_send_binding(
+    record: &OutboundIntent,
+    text: &str,
+    model: &Option<String>,
+    reasoning_effort: &Option<String>,
+    attachments: &[(String, String, Vec<u8>)],
+) -> CoreResult<()> {
+    let attachments_match = attachments.len() == record.payload.attachments.len()
+        && attachments.iter().zip(&record.payload.attachments).all(
+            |((name, mime, bytes), view)| {
+                view.name.as_deref() == Some(name.as_str())
+                    && view.mime == *mime
+                    && view.size == Some(bytes.len() as u64)
+            },
+        );
+    if record.kind != OutboundIntentKind::DirectSend
+        || record.payload.text != text
+        || &record.payload.model != model
+        || &record.payload.reasoning_effort != reasoning_effort
+        || !attachments_match
+    {
+        return Err(CoreError::InvalidCommand(
+            "intent_id is already bound to a different target or message".into(),
         ));
     }
     Ok(())

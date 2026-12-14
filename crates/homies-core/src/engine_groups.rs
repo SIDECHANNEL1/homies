@@ -216,14 +216,25 @@ impl HomiesEngine {
                     && record.payload.failure_retryable.is_none()
                     && room.transport == RoomTransportKind::HostRpc
                 {
-                    match self
-                        .verify_hosted_group_event_absent(
+                    // Verify on the route the failed attempt used, when one was recorded;
+                    // the room's current owner may have changed since that attempt.
+                    let verified = if record.payload.profile_bound {
+                        self.verify_hosted_group_event_absent_on_route(
+                            &room.primary_gateway_id,
+                            &room.room_id,
+                            &record.payload.wire_id,
+                            record.payload.profile.clone(),
+                        )
+                        .await
+                    } else {
+                        self.verify_hosted_group_event_absent(
                             &room.primary_gateway_id,
                             &room.room_id,
                             &record.payload.wire_id,
                         )
                         .await
-                    {
+                    };
+                    match verified {
                         Ok(true) => {}
                         Ok(false) => {
                             let mut done = record.clone();
@@ -262,6 +273,10 @@ impl HomiesEngine {
             .or_else(|| norm_opt(thread_id))
             .unwrap_or_else(|| format!("thr-{intent_id}"));
 
+        let (bound_profile, profile_bound) = match existing.as_ref() {
+            Some(r) if r.payload.profile_bound => (r.payload.profile.clone(), true),
+            _ => (None, false),
+        };
         let mut intent = OutboundIntent {
             intent_id: intent_id.to_string(),
             kind: OutboundIntentKind::GroupSend,
@@ -272,6 +287,8 @@ impl HomiesEngine {
                 wire_id: event_id.clone(),
                 text: clean.to_string(),
                 thread_id: Some(tid.clone()),
+                profile: bound_profile,
+                profile_bound,
                 ..Default::default()
             },
             updated_at: now_secs(),
@@ -282,18 +299,11 @@ impl HomiesEngine {
         let (send_res, pre_send_err): (CoreResult<()>, bool) = match room.transport {
             RoomTransportKind::HostRpc => {
                 let profile = match self
-                    .hosted_room_profile(&room.primary_gateway_id, &room.room_id)
+                    .group_send_route(&mut intent, &room.primary_gateway_id, &room.room_id)
                     .await
                 {
                     Ok(p) => p,
-                    Err(err) => {
-                        intent.payload.status = OutboundIntentStatus::FailedPreAdmission;
-                        intent.payload.failure_reason = Some(err.to_string());
-                        intent.payload.failure_retryable = Some(false);
-                        intent.updated_at = now_secs();
-                        self.persist_intent(&intent).await?;
-                        return Err(err);
-                    }
+                    Err(err) => return Err(err),
                 };
                 match self.clone_ws(&room.primary_gateway_id).await {
                     Ok(ws) => (
@@ -333,7 +343,7 @@ impl HomiesEngine {
         };
 
         if let Err(err) = send_res {
-            let (status, retryable) = if pre_send_err {
+            let (status, mut retryable) = if pre_send_err {
                 (OutboundIntentStatus::FailedPreAdmission, Some(true))
             } else if matches!(
                 err,
@@ -347,6 +357,13 @@ impl HomiesEngine {
             } else {
                 (OutboundIntentStatus::FailedPreAdmission, Some(false))
             };
+            if status == OutboundIntentStatus::Submitting
+                && room.transport == RoomTransportKind::HostRpc
+            {
+                // Any uncertain hosted outcome (timeout, dropped socket, `-32000`) is
+                // reconciled against the room log on retry, never blindly replayed.
+                retryable = None;
+            }
             intent.payload.status = status;
             intent.payload.failure_reason = Some(err.to_string());
             intent.payload.failure_retryable = retryable;

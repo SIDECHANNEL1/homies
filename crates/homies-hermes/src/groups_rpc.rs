@@ -116,8 +116,7 @@ impl GatewayConnection {
         let val = self
             .call_rpc("groups.log", Some(with_optional_profile(obj, profile)))
             .await?;
-        serde_json::from_value(val)
-            .map_err(|err| HermesError::Protocol(format!("invalid groups.log result: {err}")))
+        parse_groups_log_result(val)
     }
 
     pub async fn groups_send(
@@ -272,6 +271,26 @@ impl GatewayConnection {
         self.call_rpc("groups.discard", Some(with_optional_profile(obj, profile)))
             .await
     }
+}
+
+/// Parse a `groups.log` result matching the `{events, cursor, has_more}` schema.
+///
+/// `events` is required and must be an array: an empty object would otherwise deserialize
+/// into an empty, terminal page through serde defaults, and callers that scan the log to
+/// prove an event is absent would treat a malformed reply as proof of absence.
+pub(crate) fn parse_groups_log_result(val: Value) -> Result<GroupsLogResult> {
+    let Some(obj) = val.as_object() else {
+        return Err(HermesError::Protocol(
+            "invalid groups.log result: expected object".to_string(),
+        ));
+    };
+    if obj.get("events").is_none_or(|v| !v.is_array()) {
+        return Err(HermesError::Protocol(
+            "invalid groups.log result: missing events array".to_string(),
+        ));
+    }
+    serde_json::from_value(val)
+        .map_err(|err| HermesError::Protocol(format!("invalid groups.log result: {err}")))
 }
 
 /// Parse a `groups.list` result matching the `{rooms, next_offset}` schema.

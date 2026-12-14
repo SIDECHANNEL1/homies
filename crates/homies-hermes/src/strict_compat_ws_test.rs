@@ -13,7 +13,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::client::GatewayClient;
 use crate::error::HermesError;
-use crate::groups_rpc::parse_groups_list_result;
+use crate::groups_rpc::{parse_groups_list_result, parse_groups_log_result};
 use crate::prompt_rpc::{PromptAttachment, PromptSubmitRequest};
 use crate::protocol::{parse_ndjson_frames, IncomingFrame, RpcResponse, GATEWAY_SUBPROTOCOL};
 use crate::registry::AgentEndpoint;
@@ -977,4 +977,30 @@ fn groups_list_result_enforces_rooms_contract_and_handles_optional_next_offset()
     assert!(parse_groups_list_result(json!({"items": two}), Some(2), Some(0)).is_err());
     assert!(parse_groups_list_result(json!(two), Some(2), Some(0)).is_err());
     assert!(parse_groups_list_result(json!({"rooms": null}), Some(2), Some(0)).is_err());
+}
+
+#[test]
+fn groups_log_result_requires_events_array() {
+    // An empty object must not deserialize into an empty terminal page: callers scan
+    // the log to prove an event absent, so a malformed reply has to be an error.
+    assert!(parse_groups_log_result(json!({})).is_err());
+    assert!(parse_groups_log_result(json!({"ok": true})).is_err());
+    assert!(parse_groups_log_result(json!({"events": null})).is_err());
+    assert!(parse_groups_log_result(json!({"events": "none"})).is_err());
+
+    let empty =
+        parse_groups_log_result(json!({"events": [], "cursor": 0, "has_more": false})).unwrap();
+    assert!(empty.events.is_empty());
+    assert!(!empty.has_more);
+
+    let page = parse_groups_log_result(json!({
+        "events": [{"room_id": "r-1", "seq": 7, "event_id": "e-1", "kind": "message.user"}],
+        "cursor": 7,
+        "has_more": true
+    }))
+    .unwrap();
+    assert_eq!(page.events.len(), 1);
+    assert_eq!(page.events[0].event_id, "e-1");
+    assert_eq!(page.cursor, 7);
+    assert!(page.has_more);
 }

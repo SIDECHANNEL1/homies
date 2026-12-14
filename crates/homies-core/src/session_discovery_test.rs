@@ -124,6 +124,24 @@ fn merge_discovered_sessions_unions_stored_and_live_by_durable_id() {
     assert_eq!(resolve_session_title(&merged[1].row), "");
 }
 
+#[test]
+fn merge_discovered_sessions_drops_runtime_id_on_profile_conflict() {
+    let row = |runtime: &str| SessionListRow {
+        session_id: runtime.into(),
+        resolved_id: Some("dur-1".into()),
+        ..Default::default()
+    };
+    let merged = merge_discovered_sessions(vec![
+        (Some("default".into()), vec![row("rt-default")], Vec::new()),
+        (Some("work".into()), vec![row("rt-work")], Vec::new()),
+    ]);
+    assert_eq!(merged.len(), 1);
+    // The session is profile-ambiguous, and neither profile's runtime id may be
+    // installed on a chat whose owning profile is unknown.
+    assert_eq!(merged[0].profile, None);
+    assert_eq!(merged[0].runtime_session_id, None);
+}
+
 #[tokio::test]
 async fn sync_discovers_stored_and_live_sessions_across_profiles_without_fake_title() {
     let dir = tempdir().unwrap();

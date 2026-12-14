@@ -5,9 +5,11 @@ use serde_json::Value;
 
 use crate::dto_commands::CoreEvent;
 use crate::engine::HomiesEngine;
+use crate::engine_messaging::now_secs;
 use crate::error::{CoreError, CoreResult};
 use crate::state::HostedRoomOwner;
 use crate::store::ConversationPref;
+use crate::store_intents::{OutboundIntent, OutboundIntentStatus};
 
 pub(crate) fn norm_opt(opt: Option<&str>) -> Option<String> {
     opt.map(str::trim)
@@ -213,7 +215,15 @@ impl HomiesEngine {
             return Ok(None);
         };
         match gw.hosted_room_owners.get(room_id) {
-            Some(HostedRoomOwner::Profile(prof)) => Ok(prof.clone()),
+            Some(HostedRoomOwner::Profile(Some(prof))) => Ok(Some(prof.clone())),
+            // A stored unscoped owner is only trustworthy while the gateway has at most
+            // one profile; once several are known it must not bypass the guard below.
+            Some(HostedRoomOwner::Profile(None)) if gw.profiles.len() > 1 => {
+                Err(CoreError::InvalidCommand(format!(
+                    "hosted room '{room_id}' has no verified owning profile on gateway '{gateway_id}'"
+                )))
+            }
+            Some(HostedRoomOwner::Profile(None)) => Ok(None),
             Some(HostedRoomOwner::Ambiguous) => Err(CoreError::InvalidCommand(format!(
                 "hosted room '{room_id}' matched multiple profiles on gateway '{gateway_id}'"
             ))),
@@ -228,6 +238,37 @@ impl HomiesEngine {
         }
     }
 
+    /// Resolve the profile route for a group send, recording it on the intent (and
+    /// persisting the intent) the first time, so retries verify and resend on the route
+    /// of the original attempt instead of the room's current owner.
+    pub(crate) async fn group_send_route(
+        &self,
+        intent: &mut OutboundIntent,
+        gateway_id: &str,
+        room_id: &str,
+    ) -> CoreResult<Option<String>> {
+        if intent.payload.profile_bound {
+            return Ok(intent.payload.profile.clone());
+        }
+        match self.hosted_room_profile(gateway_id, room_id).await {
+            Ok(p) => {
+                intent.payload.profile = p.clone();
+                intent.payload.profile_bound = true;
+                intent.updated_at = now_secs();
+                self.persist_intent(intent).await?;
+                Ok(p)
+            }
+            Err(err) => {
+                intent.payload.status = OutboundIntentStatus::FailedPreAdmission;
+                intent.payload.failure_reason = Some(err.to_string());
+                intent.payload.failure_retryable = Some(false);
+                intent.updated_at = now_secs();
+                self.persist_intent(intent).await?;
+                Err(err)
+            }
+        }
+    }
+
     /// Scan bounded `groups.log` pages to prove whether `event_id` is absent (`Ok(true)`) or
     /// already committed (`Ok(false)`) before retrying an uncertain `-32000` group send.
     pub(crate) async fn verify_hosted_group_event_absent(
@@ -237,6 +278,19 @@ impl HomiesEngine {
         event_id: &str,
     ) -> CoreResult<bool> {
         let profile = self.hosted_room_profile(gateway_id, room_id).await?;
+        self.verify_hosted_group_event_absent_on_route(gateway_id, room_id, event_id, profile)
+            .await
+    }
+
+    /// Like [`Self::verify_hosted_group_event_absent`], but scans the log on an
+    /// already-resolved profile route instead of the room's current owner.
+    pub(crate) async fn verify_hosted_group_event_absent_on_route(
+        &self,
+        gateway_id: &str,
+        room_id: &str,
+        event_id: &str,
+        profile: Option<String>,
+    ) -> CoreResult<bool> {
         let ws = self.clone_ws(gateway_id).await?;
         let mut since: i64 = 0;
         for _ in 0..25 {

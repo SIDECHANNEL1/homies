@@ -180,6 +180,10 @@ pub struct AppState {
     pub rooms: Vec<UnifiedRoomState>,
     pub room_messages: HashMap<String, Vec<UnifiedMessage>>,
     pub room_cursors: HashMap<String, i64>,
+    /// Profile route each room's cached messages/cursor were accumulated under, keyed by
+    /// conversation id. A change of owning profile invalidates the cached log, whose
+    /// sequence space is per-profile.
+    pub room_log_profiles: HashMap<String, Option<String>>,
     pub prefs: HashMap<String, ConversationPref>,
     pub drafts_text: HashMap<String, String>,
     /// Non-terminal outbound intents hydrated from `LocalIndexStore`.
@@ -202,6 +206,7 @@ impl AppState {
             rooms: Vec::new(),
             room_messages: HashMap::new(),
             room_cursors: HashMap::new(),
+            room_log_profiles: HashMap::new(),
             prefs: HashMap::new(),
             drafts_text: HashMap::new(),
             open_intents: HashMap::new(),
