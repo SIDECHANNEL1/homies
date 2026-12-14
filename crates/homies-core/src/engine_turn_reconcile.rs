@@ -103,7 +103,9 @@ impl HomiesEngine {
         let snap = ws.session_resume(&session_id, profile.as_deref()).await?;
         let live_sid = snap
             .get("session_id")
+            .or_else(|| snap.get("id"))
             .and_then(Value::as_str)
+            .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(&session_id)
             .to_string();
@@ -187,8 +189,16 @@ impl HomiesEngine {
             .admission_id
             .clone()
             .unwrap_or_else(|| intent.payload.wire_id.clone());
-        match ws.prompt_receipt(&lookup_id, true).await {
-            Ok(receipt) => {
+        let verified_receipt = if ws.is_session_authority() {
+            ws.prompt_receipt(&lookup_id, true)
+                .await
+                .ok()
+                .filter(|r| !matches!(r.outcome, PromptOutcome::Other(_)))
+        } else {
+            None
+        };
+        match verified_receipt {
+            Some(receipt) => {
                 if let Some(durable_sid) = receipt.session_id.as_deref() {
                     intent.conversation_id = self
                         .adopt_admission_session(
@@ -217,22 +227,22 @@ impl HomiesEngine {
                 }
                 Ok(())
             }
-            Err(_) => {
+            None => {
                 {
                     let mut st = self.state.write().await;
                     let resolved = st.resolve_direct_id(&intent.conversation_id);
                     if let Some(chat) = st.direct_chats.get_mut(&resolved) {
-                        chat.running = true;
-                        if chat.active_admission_id.is_none() {
-                            chat.active_admission_id = Some(lookup_id);
-                        }
+                        chat.running = false;
                     }
                 }
                 intent.payload.status = OutboundIntentStatus::Submitting;
+                intent.payload.failure_reason =
+                    Some("prompt.submit timed out; outcome is uncertain".to_string());
+                intent.payload.failure_retryable = Some(false);
                 intent.updated_at = now_secs();
                 self.persist_intent(intent).await?;
                 self.emit_state().await;
-                Ok(())
+                Err(CoreError::Hermes(homies_hermes::HermesError::Timeout))
             }
         }
     }

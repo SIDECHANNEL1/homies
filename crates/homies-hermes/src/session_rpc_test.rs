@@ -25,10 +25,12 @@ fn runtime_with(sources: Vec<&str>, parameters: Vec<&str>) -> RuntimeDescription
 }
 
 #[test]
-fn session_create_sends_request_id_and_advertised_keys_only() {
-    let rt = runtime_with(vec!["tui", "desktop"], vec!["title", "model"]);
+fn session_create_preserves_request_id_and_routing_profile_across_runtime_metadata() {
+    // Older explicit metadata naming neither `request_id` nor `idempotency_key` and omitting `profile`:
+    // must not blindly downgrade `request_id` and must keep routing `profile`.
+    let older_rt = runtime_with(vec!["tui", "desktop"], vec!["title", "model"]);
     let plan = build_session_create_params(
-        Some(&rt),
+        Some(&older_rt),
         Some(" req-1 "),
         Some(" My Chat "),
         Some("yumeko"),
@@ -41,12 +43,39 @@ fn session_create_sends_request_id_and_advertised_keys_only() {
             "source": "desktop",
             "request_id": "req-1",
             "title": "My Chat",
+            "profile": "yumeko",
             "model": "gpt-5",
         })
     );
-    assert!(plan.params.get("profile").is_none());
+    assert!(plan.params.get("idempotency_key").is_none());
     assert!(plan.params.get("reasoning").is_none());
     assert_eq!(plan.deferred_reasoning.as_deref(), Some("high"));
+
+    // Current canonical `CREATE_FIELDS | {title}` omits shared routing `profile`.
+    let canonical_rt = runtime_with(
+        vec!["gui", "tui"],
+        vec!["request_id", "title", "model", "reasoning"],
+    );
+    let canonical_plan = build_session_create_params(
+        Some(&canonical_rt),
+        Some("req-canon"),
+        Some("My Chat"),
+        Some("yumeko"),
+        Some("gpt-5"),
+        Some("high"),
+    );
+    assert_eq!(
+        canonical_plan.params,
+        json!({
+            "source": "gui",
+            "request_id": "req-canon",
+            "title": "My Chat",
+            "profile": "yumeko",
+            "model": "gpt-5",
+            "reasoning": "high",
+        })
+    );
+    assert_eq!(canonical_plan.deferred_reasoning, None);
 }
 
 #[test]
@@ -310,4 +339,109 @@ async fn session_interrupt_rpc_sends_profile_over_ws() {
 
     conn.close().await.unwrap();
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn session_create_non_authority_without_metadata_uses_idempotency_key_over_ws() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&calls);
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        // Echo the client's requested subprotocol, as a real Hermes gateway does.
+        let mut ws = tokio_tungstenite::accept_hdr_async(
+            stream,
+            |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+             mut resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                if let Some(proto) = req.headers().get("sec-websocket-protocol") {
+                    if let Ok(value) = proto.to_str() {
+                        let first = value.split(',').next().unwrap_or("").trim();
+                        if !first.is_empty() {
+                            if let Ok(hv) = first.parse() {
+                                resp.headers_mut().insert("sec-websocket-protocol", hv);
+                            }
+                        }
+                    }
+                }
+                Ok(resp)
+            },
+        )
+        .await
+        .unwrap();
+        let ready = json!({
+            "jsonrpc": "2.0", "method": "gateway.ready", "params": {"session_authority": false}
+        });
+        ws.send(Message::Text(format!("{ready}\n").into()))
+            .await
+            .unwrap();
+        let mut creates = 0usize;
+        while let Some(Ok(Message::Text(txt))) = ws.next().await {
+            for frame in crate::protocol::parse_ndjson_frames(&txt).unwrap() {
+                if let IncomingFrame::ServerRequest(req) = frame {
+                    assert_eq!(req.method, "session.create");
+                    let params = req.params.clone().unwrap_or(Value::Null);
+                    recorded.lock().unwrap().push((req.method.clone(), params));
+                    creates += 1;
+                    let result = json!({"session_id": format!("rt-{creates}")});
+                    let resp = RpcResponse::ok(req.id, result).to_ndjson_line().unwrap();
+                    ws.send(Message::Text(resp.into())).await.unwrap();
+                    if creates == 2 {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    let ep = AgentEndpoint::new("gw", "GW", format!("http://{addr}"));
+    let http = GatewayHttpClient::new(ep, GatewayCredentials::default()).unwrap();
+    let client = GatewayClient::new().unwrap();
+    let conn = client
+        .connect_with_http(&http, &WsAuth::Token(String::new()))
+        .await
+        .unwrap();
+    // No `runtime.describe` is ever fetched: dialect must come from the ready hint alone.
+    assert!(conn.runtime_description().is_none());
+    assert!(!conn.is_session_authority());
+    let first = conn
+        .session_create(
+            Some(" uuid-na-1 "),
+            Some("Direct"),
+            Some("yumeko"),
+            Some("gpt-5"),
+            Some("high"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first["session_id"], "rt-1");
+    let second = conn
+        .session_create(
+            Some("   "),
+            Some("Quick Chat"),
+            Some("yumeko"),
+            Some("gpt-5"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(second["session_id"], "rt-2");
+    conn.close().await.unwrap();
+    server.await.unwrap();
+    // Exactly two calls: standalone sends `reasoning_effort` inline, so no `config.set` follows.
+    let log = calls.lock().unwrap();
+    assert_eq!(log.len(), 2);
+    assert_eq!(log[0].0, "session.create");
+    assert_eq!(
+        log[0].1,
+        json!({
+            "source": "gui", "idempotency_key": "uuid-na-1",
+            "title": "Direct", "profile": "yumeko", "model": "gpt-5",
+            "reasoning_effort": "high",
+        })
+    );
+    assert_eq!(log[1].0, "session.create");
+    assert_eq!(
+        log[1].1,
+        json!({"source": "gui", "title": "Quick Chat", "profile": "yumeko", "model": "gpt-5"})
+    );
 }

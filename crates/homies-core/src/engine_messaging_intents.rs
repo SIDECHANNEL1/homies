@@ -18,7 +18,7 @@ use crate::message_merge::{
     build_optimistic_message, mark_submission_failed, mark_submission_pending,
     mark_submission_sent, next_seq, upsert_message,
 };
-use crate::store_intents::{OutboundIntent, OutboundIntentStatus};
+use crate::store_intents::{classify_mutation_rpc_failure, OutboundIntent, OutboundIntentStatus};
 
 /// Synchronous RAII claim preventing concurrent RPC dispatches for the same `intent_id`.
 pub(crate) struct IntentFlightGuard<'a> {
@@ -171,11 +171,13 @@ impl HomiesEngine {
         let ws = match self.clone_ws(&target.gateway_id).await {
             Ok(ws) => ws,
             Err(err) => {
-                self.record_pre_admission_failure(
+                self.record_submit_failure(
                     conv_id,
                     &submission_id,
                     intent,
+                    OutboundIntentStatus::FailedPreAdmission,
                     &err.to_string(),
+                    Some(true),
                 )
                 .await?;
                 return Err(err);
@@ -183,12 +185,19 @@ impl HomiesEngine {
         };
         if !intent.payload.attachments.is_empty() && !ws.is_session_authority() {
             let msg = "attachments need a gateway that is the session authority".to_string();
-            self.record_pre_admission_failure(conv_id, &submission_id, intent, &msg)
-                .await?;
+            self.record_submit_failure(
+                conv_id,
+                &submission_id,
+                intent,
+                OutboundIntentStatus::FailedPreAdmission,
+                &msg,
+                Some(false),
+            )
+            .await?;
             return Err(CoreError::InvalidCommand(msg));
         }
 
-        let mut target_sid = match target.runtime_session_id.clone() {
+        let target_sid = match target.runtime_session_id.clone() {
             Some(rt) if !target.needs_resubscribe => rt,
             _ => {
                 self.resume_chat_for_submit(&ws, target, conv_id, &submission_id, intent)
@@ -225,23 +234,25 @@ impl HomiesEngine {
                 mime: file.mime.clone(),
             })
             .collect();
-        let mut outcome = self
+        let outcome = self
             .send_prompt_rpc(&ws, &target_sid, intent, profile, &prompt_files)
             .await;
-        if outcome.as_ref().is_err_and(is_permission_denied_rpc_error) {
-            if let Ok(new_sid) = self
-                .resume_chat_for_submit(&ws, target, conv_id, &submission_id, intent)
-                .await
-            {
-                target_sid = new_sid;
-                outcome = self
-                    .send_prompt_rpc(&ws, &target_sid, intent, profile, &prompt_files)
-                    .await;
-            }
-        }
         match outcome {
             Ok(value) => {
                 let admission = PromptAdmission::from_value(&value);
+                if !admission.is_acknowledged() && admission.user_row_id.is_none() {
+                    let msg = "prompt.submit returned ambiguous unacknowledged response";
+                    self.record_submit_failure(
+                        conv_id,
+                        &submission_id,
+                        intent,
+                        OutboundIntentStatus::Submitting,
+                        msg,
+                        Some(false),
+                    )
+                    .await?;
+                    return Err(CoreError::InvalidCommand(msg.to_string()));
+                }
                 let mut active_conv_id = conv_id.to_string();
                 if let Some(durable_sid) = admission.session_id.as_deref() {
                     active_conv_id = self
@@ -295,11 +306,22 @@ impl HomiesEngine {
             }
             Err(HermesError::Timeout) => self.handle_submit_timeout(target, &ws, intent).await,
             Err(err) => {
-                self.record_pre_admission_failure(
+                let (status, retryable) =
+                    if matches!(err, HermesError::RpcError { code: -32000, .. })
+                        && ws.is_session_authority()
+                    {
+                        (OutboundIntentStatus::Submitting, None)
+                    } else {
+                        let (s, r) = classify_mutation_rpc_failure(&err);
+                        (s, Some(r))
+                    };
+                self.record_submit_failure(
                     conv_id,
                     &submission_id,
                     intent,
+                    status,
                     &err.to_string(),
+                    retryable,
                 )
                 .await?;
                 Err(CoreError::Hermes(err))
@@ -341,15 +363,32 @@ impl HomiesEngine {
         {
             Ok(snap) => snap,
             Err(err) => {
+                let retryable = matches!(
+                    err,
+                    HermesError::Disconnected
+                        | HermesError::Timeout
+                        | HermesError::Closed
+                        | HermesError::WebSocket(_)
+                        | HermesError::RpcError { code: -32000, .. }
+                );
                 let detail = err.to_string();
-                self.record_pre_admission_failure(conv_id, submission_id, intent, &detail)
-                    .await?;
+                self.record_submit_failure(
+                    conv_id,
+                    submission_id,
+                    intent,
+                    OutboundIntentStatus::FailedPreAdmission,
+                    &detail,
+                    Some(retryable),
+                )
+                .await?;
                 return Err(CoreError::Hermes(err));
             }
         };
         let live = snap
             .get("session_id")
+            .or_else(|| snap.get("id"))
             .and_then(Value::as_str)
+            .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(&target.session_id)
             .to_string();
@@ -364,30 +403,25 @@ impl HomiesEngine {
         Ok(live)
     }
 
-    pub(crate) async fn record_pre_admission_failure(
+    async fn record_submit_failure(
         &self,
         conv_id: &str,
         submission_id: &str,
         intent: &mut OutboundIntent,
+        status: OutboundIntentStatus,
         reason: &str,
+        retryable: Option<bool>,
     ) -> CoreResult<()> {
         if let Some(chat) = self.state.write().await.direct_chats.get_mut(conv_id) {
             mark_submission_failed(&mut chat.messages, submission_id);
             chat.running = false;
         }
-        intent.payload.status = OutboundIntentStatus::FailedPreAdmission;
+        intent.payload.status = status;
         intent.payload.failure_reason = Some(reason.to_string());
-        intent.payload.failure_retryable = Some(true);
+        intent.payload.failure_retryable = retryable;
         intent.updated_at = now_secs();
         self.persist_intent(intent).await?;
         self.emit_state().await;
         Ok(())
     }
-}
-
-fn is_permission_denied_rpc_error(err: &HermesError) -> bool {
-    matches!(err, HermesError::RpcError { message, .. } if {
-        let lower = message.to_ascii_lowercase();
-        lower.contains("permission_denied") || lower.contains("not subscribed")
-    })
 }

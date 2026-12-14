@@ -15,10 +15,29 @@ use tracing::{debug, warn};
 use crate::error::{HermesError, Result};
 use crate::protocol::{
     notification_to_event, parse_ndjson_frames, server_request_to_event, GatewayEvent,
-    GatewayReadyPayload, IncomingFrame,
+    GatewayReadyPayload, IncomingFrame, RpcErrorObject,
 };
 
-pub(crate) type PendingMap = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value>>>>>;
+#[derive(Debug, Clone)]
+pub(crate) enum RpcOutcomeError {
+    Remote(RpcErrorObject),
+    Transport(HermesError),
+}
+
+impl RpcOutcomeError {
+    pub(crate) fn into_hermes_error(self) -> HermesError {
+        match self {
+            Self::Remote(err) => HermesError::RpcError {
+                code: err.code,
+                message: err.message,
+            },
+            Self::Transport(err) => err,
+        }
+    }
+}
+
+pub(crate) type PendingMap =
+    Arc<Mutex<HashMap<String, oneshot::Sender<std::result::Result<Value, RpcOutcomeError>>>>>;
 
 pub(crate) enum OutboundCommand {
     SendText {
@@ -195,7 +214,7 @@ pub(crate) async fn run_io_loop<S, R>(
     ctx.connected.store(false, Ordering::SeqCst);
     let mut pending = ctx.pending.lock().await;
     for (_, waiter) in pending.drain() {
-        let _ = waiter.send(Err(HermesError::Closed));
+        let _ = waiter.send(Err(RpcOutcomeError::Transport(HermesError::Closed)));
     }
 }
 
@@ -209,10 +228,7 @@ async fn dispatch_incoming_frame(
             let key = resp.id.to_key();
             if let Some(waiter) = pending.lock().await.remove(&key) {
                 let outcome = match resp.error {
-                    Some(err) => Err(HermesError::RpcError {
-                        code: err.code,
-                        message: err.message,
-                    }),
+                    Some(err) => Err(RpcOutcomeError::Remote(err)),
                     None => Ok(resp.result.unwrap_or(Value::Null)),
                 };
                 let _ = waiter.send(outcome);

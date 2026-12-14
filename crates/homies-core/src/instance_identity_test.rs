@@ -289,3 +289,74 @@ fn session_row_decides_whether_a_turn_is_still_running() {
     st.ingest_sessions("local", "Local", vec![session("s1", "Chat")], None);
     assert!(st.direct_chats[&key].running);
 }
+
+fn profile_info(name: &str) -> homies_hermes::ProfileInfo {
+    homies_hermes::ProfileInfo {
+        name: name.into(),
+        display_name: None,
+        active: false,
+        model: None,
+        has_avatar: false,
+        description: String::new(),
+        bot_title: None,
+        ui_meta: None,
+        ui_meta_revisions: None,
+        extra: Default::default(),
+    }
+}
+
+fn discovered(durable: &str, runtime: &str, profile: Option<&str>) -> DiscoveredSession {
+    DiscoveredSession {
+        row: SessionListRow {
+            session_id: runtime.into(),
+            resolved_id: Some(durable.into()),
+            title: "Chat".into(),
+            ..Default::default()
+        },
+        profile: profile.map(str::to_string),
+        runtime_session_id: Some(runtime.into()),
+    }
+}
+
+#[test]
+fn discovery_overwrite_of_a_resumed_binding_requires_resubscribe() {
+    let mut st = aliased_state();
+    let key = format!("dm:{INSTANCE}:dur-1");
+    st.ingest_discovered_sessions("local", vec![discovered("dur-1", "rt-1", None)], None);
+    {
+        let chat = st.direct_chats.get_mut(&key).unwrap();
+        assert_eq!(chat.runtime_session_id.as_deref(), Some("rt-1"));
+        // Simulate a concurrent resume installing a fresh binding, already subscribed.
+        chat.runtime_session_id = Some("rt-resumed".into());
+        chat.needs_resubscribe = false;
+    }
+    // A stale discovery pass regresses the binding to the listed runtime id; the
+    // subscription flag must not stay clear, or sends would use the stale binding.
+    st.ingest_discovered_sessions("local", vec![discovered("dur-1", "rt-1", None)], None);
+    let chat = &st.direct_chats[&key];
+    assert_eq!(chat.runtime_session_id.as_deref(), Some("rt-1"));
+    assert!(chat.needs_resubscribe);
+}
+
+#[test]
+fn unscoped_row_does_not_bind_runtime_on_multi_profile_gateway() {
+    let mut st = aliased_state();
+    st.gateways.get_mut("local").unwrap().profiles =
+        vec![profile_info("default"), profile_info("work")];
+    let key = format!("dm:{INSTANCE}:dur-1");
+    st.ingest_discovered_sessions(
+        "local",
+        vec![discovered("dur-1", "rt-work", Some("work"))],
+        None,
+    );
+    assert_eq!(
+        st.direct_chats[&key].runtime_session_id.as_deref(),
+        Some("rt-work")
+    );
+    // An unscoped row carrying a different runtime id must not rebind a chat whose
+    // profile is already known on a multi-profile gateway.
+    st.ingest_discovered_sessions("local", vec![discovered("dur-1", "rt-other", None)], None);
+    let chat = &st.direct_chats[&key];
+    assert_eq!(chat.profile.as_deref(), Some("work"));
+    assert_eq!(chat.runtime_session_id.as_deref(), Some("rt-work"));
+}

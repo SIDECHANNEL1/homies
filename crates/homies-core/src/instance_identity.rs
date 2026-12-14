@@ -196,13 +196,16 @@ impl AppState {
             }
 
             let preview = previews
-                .and_then(|pm| pm.get("previews").or(Some(pm)))
+                .and_then(|pm| {
+                    pm.get("sessions")
+                        .or_else(|| pm.get("previews"))
+                        .or(Some(pm))
+                })
                 .and_then(|m| {
                     m.get(&sid)
                         .or_else(|| (!raw_sid.is_empty()).then(|| m.get(&raw_sid)).flatten())
                 })
-                .and_then(|v| v.get("text"))
-                .and_then(Value::as_str)
+                .and_then(|v| v.get("text").and_then(Value::as_str).or_else(|| v.as_str()))
                 .map(str::to_string)
                 .or_else(|| row.preview.clone().filter(|p| !p.trim().is_empty()));
             let title = resolve_session_title(&row);
@@ -213,10 +216,29 @@ impl AppState {
                 chat
             });
             chat.session_id = sid;
+            // An unscoped row on a multi-profile gateway must not bind its runtime id
+            // to a chat whose profile is already known to be a specific one.
+            let unscoped_conflict = item.profile.is_none()
+                && chat.profile.is_some()
+                && self
+                    .gateways
+                    .get(gateway_id)
+                    .is_some_and(|g| g.profiles.len() > 1);
             if chat.gateway_id != io_gateway {
                 // The canonical alias changed: live events must be re-subscribed through it.
                 chat.gateway_id = io_gateway.clone();
                 chat.runtime_session_id = None;
+                chat.needs_resubscribe = true;
+            } else if gateway_id == io_gateway
+                && !unscoped_conflict
+                && !raw_sid.is_empty()
+                && raw_sid != chat.session_id
+                && chat.runtime_session_id.as_deref() != Some(raw_sid.as_str())
+            {
+                chat.runtime_session_id = Some(raw_sid);
+                // Any ingestion-driven change of the runtime binding invalidates the
+                // live subscription, including overwriting a binding a concurrent
+                // resume just installed and had already marked subscribed.
                 chat.needs_resubscribe = true;
             }
             if !title.is_empty() {

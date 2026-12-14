@@ -237,6 +237,17 @@ async fn pre_admission_failure_retry_reuses_submission_id_and_adopts_durable_ses
                 }))
             }
         }
+        "prompt.receipt" => Ok(json!({
+            "admission_id": "adm-pre-0",
+            "submission_id": "intent-pre",
+            "status": "failed",
+            "result": {
+                "outcome": "failed",
+                "failure_reason": "transient failure",
+                "failure_retryable": true,
+                "partial_side_effects": false
+            }
+        })),
         other => panic!("unexpected rpc {other}"),
     })
     .await;
@@ -259,10 +270,7 @@ async fn pre_admission_failure_retry_reuses_submission_id_and_adopts_durable_ses
             Some("intent-pre")
         );
         let intent = &st.open_intents["intent-pre"];
-        assert_eq!(
-            intent.payload.status,
-            OutboundIntentStatus::FailedPreAdmission
-        );
+        assert_eq!(intent.payload.status, OutboundIntentStatus::Submitting);
         assert_eq!(intent.payload.wire_id, "intent-pre");
     }
 
@@ -318,6 +326,17 @@ async fn restart_hydrates_open_intents_and_reuses_submission_id_on_retry() {
             HomiesEngine::new(Arc::new(MemoryKeyStore::new()), store1, key.clone()).unwrap(),
         );
         attach_mock_gateway(&engine1, "gw", &url1).await;
+        // Genuine pre-send disconnected setup: close the active socket before sending.
+        engine1
+            .connections
+            .lock()
+            .await
+            .get("gw")
+            .unwrap()
+            .ws
+            .close()
+            .await
+            .unwrap();
         conv_id = seed_direct_chat(&engine1, "gw", "s-1", Some("rt-1"), None).await;
         assert!(engine1
             .dispatch(send_cmd(&conv_id, "survive restart", "intent-restart"))
@@ -643,4 +662,258 @@ async fn cancel_queued_prompt_is_idempotent() {
         .filter(|(m, _)| m == "prompt.cancel")
         .count();
     assert_eq!(cancels, 2);
+}
+
+#[tokio::test]
+async fn timed_out_intent_settles_from_receipt_despite_not_retryable_flag() {
+    let dir = tempdir().unwrap();
+    let store =
+        LocalIndexStore::open_at(dir.path().join("index.sqlite3"), MasterKey::generate()).unwrap();
+    let engine = Arc::new(
+        HomiesEngine::new(
+            Arc::new(MemoryKeyStore::new()),
+            store,
+            MasterKey::generate(),
+        )
+        .unwrap(),
+    );
+
+    let (url, log) = spawn_mock_gateway(|method, _| match method {
+        "prompt.receipt" => Ok(json!({
+            "admission_id": "adm-timeout",
+            "status": "running",
+            "result": {"outcome": "running", "partial_side_effects": false}
+        })),
+        other => panic!("unexpected rpc {other}"),
+    })
+    .await;
+    attach_mock_gateway(&engine, "gw", &url).await;
+    let conv_id = seed_direct_chat(&engine, "gw", "s-1", Some("rt-1"), None).await;
+
+    // The state `handle_submit_timeout` persists when the first receipt lookup
+    // finds nothing: Submitting with `failure_retryable = Some(false)` and no
+    // admission id. A retry must still consult the receipt before rejecting.
+    let intent = OutboundIntent {
+        intent_id: "intent-timeout".to_string(),
+        kind: OutboundIntentKind::DirectSend,
+        conversation_id: conv_id.clone(),
+        payload: OutboundIntentPayload {
+            status: OutboundIntentStatus::Submitting,
+            gateway_id: Some("gw".to_string()),
+            wire_id: "intent-timeout".to_string(),
+            text: "hello".to_string(),
+            failure_reason: Some("prompt.submit timed out; outcome is uncertain".to_string()),
+            failure_retryable: Some(false),
+            ..Default::default()
+        },
+        updated_at: 1,
+    };
+    engine.persist_intent(&intent).await.unwrap();
+
+    engine
+        .dispatch(CoreCommand::RetrySubmission {
+            conversation_id: conv_id.clone(),
+            intent_id: "intent-timeout".to_string(),
+        })
+        .await
+        .unwrap();
+
+    let calls = log.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, "prompt.receipt");
+
+    let st = engine.state.read().await;
+    let settled = &st.open_intents["intent-timeout"];
+    assert_eq!(settled.payload.status, OutboundIntentStatus::Admitted);
+    // The receipt's admission id is recorded on the intent for later retries.
+    assert_eq!(settled.payload.admission_id.as_deref(), Some("adm-timeout"));
+}
+
+#[tokio::test]
+async fn group_send_retry_verifies_and_resends_on_the_recorded_route() {
+    let dir = tempdir().unwrap();
+    let store =
+        LocalIndexStore::open_at(dir.path().join("index.sqlite3"), MasterKey::generate()).unwrap();
+    let engine = Arc::new(
+        HomiesEngine::new(
+            Arc::new(MemoryKeyStore::new()),
+            store,
+            MasterKey::generate(),
+        )
+        .unwrap(),
+    );
+
+    let attempt = Arc::new(Mutex::new(0usize));
+    let attempt_clone = Arc::clone(&attempt);
+    let (url, log) = spawn_mock_gateway(move |method, params| match method {
+        "groups.send" => {
+            let mut n = attempt_clone.lock().unwrap();
+            *n += 1;
+            if *n == 1 {
+                Err((-32000, "temporary group error".to_string()))
+            } else {
+                Ok(json!({
+                    "event": {
+                        "room_id": "r1",
+                        "seq": 1,
+                        "event_id": params["event_id"],
+                        "kind": "message.user",
+                        "payload": {"text": "hello room"}
+                    },
+                    "accepted": true
+                }))
+            }
+        }
+        "groups.state" => Ok(json!({
+            "room": {"room_id": "r1", "name": "Room 1"}
+        })),
+        "groups.log" => Ok(json!({
+            "events": [],
+            "cursor": 0,
+            "latest_seq": 1,
+            "has_more": false
+        })),
+        other => panic!("unexpected rpc {other}"),
+    })
+    .await;
+    attach_mock_gateway(&engine, "gw", &url).await;
+
+    {
+        let mut st = engine.state.write().await;
+        st.rooms.push(UnifiedRoomState {
+            key: "gw:r1".into(),
+            room_id: "r1".into(),
+            name: "Room 1".into(),
+            authority_gateway_id: Some("gw".into()),
+            transport: RoomTransportKind::HostRpc,
+            primary_gateway_id: "gw".into(),
+            host_gateway_id: Some("gw".into()),
+            copy_gateway_id: None,
+            copy_link_id: None,
+            participating_gateway_ids: vec!["gw".into()],
+            gateway_labels: vec!["Mock GW".into()],
+            subject_mismatch_notice: None,
+            is_own_fleet: true,
+            members: Vec::new(),
+            working: false,
+            blocked: false,
+            latest_seq: 0,
+            updated_at: 0,
+            disbanded: false,
+        });
+        st.gateways
+            .get_mut("gw")
+            .unwrap()
+            .hosted_room_owners
+            .insert(
+                "r1".to_string(),
+                crate::state::HostedRoomOwner::Profile(Some("work".to_string())),
+            );
+    }
+
+    assert!(engine
+        .dispatch(send_cmd("room:r1", "hello room", "grp-route"))
+        .await
+        .is_err());
+
+    // The failed attempt recorded its route on the intent.
+    {
+        let st = engine.state.read().await;
+        let intent = &st.open_intents["grp-route"];
+        assert_eq!(intent.payload.status, OutboundIntentStatus::Submitting);
+        assert_eq!(intent.payload.failure_retryable, None);
+        assert!(intent.payload.profile_bound);
+        assert_eq!(intent.payload.profile.as_deref(), Some("work"));
+    }
+
+    // The room's owner changes before the retry runs.
+    engine
+        .state
+        .write()
+        .await
+        .gateways
+        .get_mut("gw")
+        .unwrap()
+        .hosted_room_owners
+        .insert(
+            "r1".to_string(),
+            crate::state::HostedRoomOwner::Profile(Some("other".to_string())),
+        );
+
+    engine
+        .dispatch(CoreCommand::RetrySubmission {
+            conversation_id: "room:r1".into(),
+            intent_id: "grp-route".into(),
+        })
+        .await
+        .unwrap();
+
+    let calls = log.lock().unwrap().clone();
+    let sends: Vec<&Value> = calls
+        .iter()
+        .filter(|(m, _)| m == "groups.send")
+        .map(|(_, p)| p)
+        .collect();
+    assert_eq!(sends.len(), 2);
+    assert!(sends.iter().all(|p| p["profile"] == "work"));
+    let logs: Vec<&Value> = calls
+        .iter()
+        .filter(|(m, _)| m == "groups.log")
+        .map(|(_, p)| p)
+        .collect();
+    // The verification scan ran on the recorded route, not the new owner.
+    assert_eq!(logs[0]["profile"], "work");
+    assert!(engine.open_intents().await.is_empty());
+}
+
+#[tokio::test]
+async fn stored_unscoped_owner_is_rejected_once_gateway_has_multiple_profiles() {
+    let dir = tempdir().unwrap();
+    let store =
+        LocalIndexStore::open_at(dir.path().join("index.sqlite3"), MasterKey::generate()).unwrap();
+    let engine = Arc::new(
+        HomiesEngine::new(
+            Arc::new(MemoryKeyStore::new()),
+            store,
+            MasterKey::generate(),
+        )
+        .unwrap(),
+    );
+    let (url, _log) = spawn_mock_gateway(|method, _| panic!("unexpected rpc {method}")).await;
+    attach_mock_gateway(&engine, "gw", &url).await;
+
+    let profile = |name: &str| homies_hermes::ProfileInfo {
+        name: name.into(),
+        display_name: None,
+        active: false,
+        model: None,
+        has_avatar: false,
+        description: String::new(),
+        bot_title: None,
+        ui_meta: None,
+        ui_meta_revisions: None,
+        extra: Default::default(),
+    };
+    {
+        let mut st = engine.state.write().await;
+        let gw = st.gateways.get_mut("gw").unwrap();
+        gw.profiles = vec![profile("default"), profile("work")];
+        gw.hosted_room_owners.insert(
+            "r1".to_string(),
+            crate::state::HostedRoomOwner::Profile(None),
+        );
+    }
+    // A stored `Profile(None)` owner must not bypass the multi-profile guard.
+    assert!(engine.hosted_room_profile("gw", "r1").await.is_err());
+
+    // On a single-profile gateway the same stored owner stays valid.
+    engine
+        .state
+        .write()
+        .await
+        .gateways
+        .get_mut("gw")
+        .unwrap()
+        .profiles = vec![profile("default")];
+    assert_eq!(engine.hosted_room_profile("gw", "r1").await.unwrap(), None);
 }

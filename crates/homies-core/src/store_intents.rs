@@ -95,9 +95,14 @@ pub struct OutboundIntentPayload {
     /// Optional group thread id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
-    /// Optional profile override for session creation or direct sends.
+    /// Optional profile override for session creation or direct sends; for group sends,
+    /// the profile route the send was attempted on once `profile_bound` is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    /// True when `profile` records the exact route a group send was attempted on, so a
+    /// retry verifies and resends on that route instead of the room's current owner.
+    #[serde(default)]
+    pub profile_bound: bool,
     /// Optional model override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -280,6 +285,77 @@ impl LocalIndexStore {
 
 fn intent_aad(intent_id: &str, kind: &str, conversation_id: &str) -> Vec<u8> {
     format!("homies:index:v1:outbound_intents:{intent_id}:{kind}:{conversation_id}").into_bytes()
+}
+
+pub(crate) fn validate_session_create_binding(
+    record: &OutboundIntent,
+    gateway_id: &str,
+    profile: &Option<String>,
+    title: &str,
+    model: &Option<String>,
+    reasoning_effort: &Option<String>,
+) -> CoreResult<()> {
+    if record.kind != OutboundIntentKind::SessionCreate
+        || record.payload.gateway_id.as_deref() != Some(gateway_id)
+        || &record.payload.profile != profile
+        || record.payload.text != title
+        || &record.payload.model != model
+        || &record.payload.reasoning_effort != reasoning_effort
+    {
+        return Err(CoreError::InvalidCommand(
+            "intent_id is already bound to different session.create parameters".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Reject a reused direct-send `intent_id` whose text, model, reasoning effort, or
+/// attachment identity differs from the stored intent. Attachments are compared as
+/// decoded `(name, mime, byte length)` triples, matching what `store_attachments`
+/// persisted into the intent's [`AttachmentView`]s.
+pub(crate) fn validate_direct_send_binding(
+    record: &OutboundIntent,
+    text: &str,
+    model: &Option<String>,
+    reasoning_effort: &Option<String>,
+    attachments: &[(String, String, Vec<u8>)],
+) -> CoreResult<()> {
+    let attachments_match = attachments.len() == record.payload.attachments.len()
+        && attachments.iter().zip(&record.payload.attachments).all(
+            |((name, mime, bytes), view)| {
+                view.name.as_deref() == Some(name.as_str())
+                    && view.mime == *mime
+                    && view.size == Some(bytes.len() as u64)
+            },
+        );
+    if record.kind != OutboundIntentKind::DirectSend
+        || record.payload.text != text
+        || &record.payload.model != model
+        || &record.payload.reasoning_effort != reasoning_effort
+        || !attachments_match
+    {
+        return Err(CoreError::InvalidCommand(
+            "intent_id is already bound to a different target or message".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn classify_mutation_rpc_failure(
+    err: &homies_hermes::HermesError,
+) -> (OutboundIntentStatus, bool) {
+    match err {
+        homies_hermes::HermesError::Disconnected => {
+            (OutboundIntentStatus::FailedPreAdmission, true)
+        }
+        homies_hermes::HermesError::Timeout
+        | homies_hermes::HermesError::Closed
+        | homies_hermes::HermesError::WebSocket(_)
+        | homies_hermes::HermesError::RpcError { code: -32000, .. } => {
+            (OutboundIntentStatus::Submitting, false)
+        }
+        _ => (OutboundIntentStatus::FailedPreAdmission, false),
+    }
 }
 
 #[cfg(test)]

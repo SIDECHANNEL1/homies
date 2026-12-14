@@ -1,16 +1,19 @@
-//! Parallel fleet synchronization and active-room polling for `HomiesEngine`.
+//! Parallel fleet synchronization for `HomiesEngine`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use homies_hermes::{GroupsStateResult, RoomEvent, SessionListRow};
-use serde_json::Value;
+use homies_hermes::{GroupsStateResult, Room, SessionListRow};
 
-use crate::dto_views::{RoomTransportKind, UnifiedMessage};
 use crate::engine::HomiesEngine;
+use crate::engine_room_sync::{fetch_hosted_rooms_paged, HostedRoomsFetch};
 use crate::error::CoreResult;
 use crate::instance_identity::same_backend;
-use crate::session_discovery::{discover_gateway_sessions, durable_session_id};
+use crate::session_discovery::{
+    discover_gateway_sessions_with_status, durable_session_id, DiscoveredSession,
+    DiscoveryCompleteness,
+};
+use crate::state::HostedRoomOwner;
 
 impl HomiesEngine {
     /// Persist a live identity so the endpoint's alias keeps merging after a restart, even when
@@ -29,6 +32,7 @@ impl HomiesEngine {
             }
         }
     }
+
     /// Refresh all connected gateways concurrently with full per-gateway fault isolation.
     pub async fn refresh_all_gateways(self: &Arc<Self>) -> CoreResult<()> {
         let ids: Vec<String> = {
@@ -51,7 +55,8 @@ impl HomiesEngine {
     }
 
     /// Synchronize profiles, 1:1 sessions, hosted rooms, Conduit links/drafts/copies/invites,
-    /// and waiting items for a single connected gateway.
+    /// and waiting items for a single connected gateway without destructively replacing known
+    /// history or state on partial failures.
     pub async fn sync_one_gateway(&self, gateway_id: &str) -> CoreResult<()> {
         let (http, ws, sync_lock) = {
             let guard = self.connections.lock().await;
@@ -67,21 +72,51 @@ impl HomiesEngine {
 
         // Publish this gateway's refreshes in order, including edits racing the fleet poll.
         let _sync = sync_lock.lock().await;
-        let include_hidden = self.state.read().await.include_hidden_sessions;
-        let profiles = ws.profiles_list().await.unwrap_or_default();
+        let (include_hidden, prev_profiles, prev_avatars, identity_known) = {
+            let st = self.state.read().await;
+            let gw = st.gateways.get(gateway_id);
+            (
+                st.include_hidden_sessions,
+                gw.map(|g| g.profiles.clone()).unwrap_or_default(),
+                gw.map(|g| g.profile_avatars.clone()).unwrap_or_default(),
+                gw.is_some_and(|g| g.instance_id.is_some()),
+            )
+        };
+
+        let profiles_res = ws.profiles_list().await;
+        let active_profiles = profiles_res.as_ref().unwrap_or(&prev_profiles);
         let mut profile_avatars = BTreeMap::new();
-        for profile in profiles.iter().filter(|p| p.has_avatar) {
-            if let Ok(asset) = ws.profiles_get_asset(&profile.name, "avatar").await {
-                if let Some(data) = asset["data"]
-                    .as_str()
-                    .filter(|url| url.starts_with("data:"))
-                {
-                    profile_avatars.insert(profile.name.clone(), data.to_owned());
+        if profiles_res.is_ok() {
+            for profile in active_profiles.iter().filter(|p| p.has_avatar) {
+                if let Ok(asset) = ws.profiles_get_asset(&profile.name, "avatar").await {
+                    if let Some(data) = asset["data"]
+                        .as_str()
+                        .filter(|url| url.starts_with("data:"))
+                    {
+                        profile_avatars.insert(profile.name.clone(), data.to_owned());
+                        continue;
+                    }
+                }
+                if let Some(cached) = prev_avatars.get(&profile.name) {
+                    profile_avatars.insert(profile.name.clone(), cached.clone());
                 }
             }
         }
+
         let model_opts = ws.model_options(None, false).await.ok();
-        let discovered = discover_gateway_sessions(&ws, &profiles, include_hidden).await;
+        let (mut discovered, mut discovery_status) = discover_gateway_sessions_with_status(
+            &ws,
+            Some(&http),
+            active_profiles,
+            include_hidden,
+        )
+        .await;
+        if profiles_res.is_err()
+            && prev_profiles.is_empty()
+            && discovery_status == DiscoveryCompleteness::Complete
+        {
+            discovery_status = DiscoveryCompleteness::Partial;
+        }
         let sessions: Vec<SessionListRow> = discovered.iter().map(|d| d.row.clone()).collect();
         let idle_sids: HashSet<String> = discovered
             .iter()
@@ -89,113 +124,91 @@ impl HomiesEngine {
             .map(|d| durable_session_id(&d.row))
             .filter(|id| !id.is_empty())
             .collect();
-        let subagents = ws.subagent_list().await.unwrap_or_default();
+        let subagents = ws.subagent_list().await.ok();
 
-        let (rooms_supported, authority_gateway_id, seatable_profiles, hosted_rooms) =
-            match ws.groups_capabilities(None).await {
-                Ok(caps) => {
-                    let rooms = ws
-                        .groups_list(false, Some(200), Some(0), None)
-                        .await
-                        .map(|r| r.rooms)
-                        .unwrap_or_default();
-                    (
-                        caps.driver,
-                        Some(caps.authority_gateway_id),
-                        caps.seatable_profiles.unwrap_or_default(),
-                        rooms,
-                    )
+        let mut hosted_fetch = fetch_hosted_rooms_paged(&ws, active_profiles).await;
+        if let HostedRoomsFetch::Fetched {
+            complete, owners, ..
+        } = &mut hosted_fetch
+        {
+            *complete &= profiles_res.is_ok();
+            // A partial catalog cannot disambiguate a room before the state RPC.
+            if !*complete {
+                let st = self.state.read().await;
+                if let Some(gw) = st.gateways.get(gateway_id) {
+                    for (id, owner) in owners {
+                        // A previously stored owner that differs, or no stored owner
+                        // at all, is unverified on an incomplete catalog.
+                        let unverified = match gw.hosted_room_owners.get(id) {
+                            Some(old) => old != owner,
+                            None => true,
+                        };
+                        if unverified {
+                            *owner = HostedRoomOwner::Ambiguous;
+                        }
+                    }
                 }
-                Err(_) => (false, None, Vec::new(), Vec::new()),
-            };
-
-        let mut room_states: HashMap<String, GroupsStateResult> = HashMap::new();
-        for room in &hosted_rooms {
-            if let Ok(st) = ws.groups_state(&room.room_id, false, None).await {
-                room_states.insert(room.room_id.clone(), st);
+            }
+        }
+        let mut fetched_room_states: HashMap<String, GroupsStateResult> = HashMap::new();
+        if let HostedRoomsFetch::Fetched {
+            ref rooms,
+            ref owners,
+            ..
+        } = hosted_fetch
+        {
+            for room in rooms {
+                let Some(HostedRoomOwner::Profile(prof)) = owners.get(&room.room_id) else {
+                    continue;
+                };
+                if let Ok(st) = ws.groups_state(&room.room_id, false, prof.as_deref()).await {
+                    fetched_room_states.insert(room.room_id.clone(), st);
+                }
             }
         }
 
-        // Conduit plugin HTTP calls (gracefully tolerate missing plugin).
+        // Conduit plugin HTTP calls (gracefully tolerate missing plugin and partial errors).
         let caps_ok = http.get_capabilities().await.is_ok();
-        let setup_ready = if caps_ok {
-            http.get_rooms_setup(None)
-                .await
-                .map(|s| s.ready)
-                .unwrap_or(false)
+        let (
+            setup_ready,
+            identity_words,
+            links,
+            drafts,
+            copies,
+            invites,
+            room_approvals,
+            waiting_raw,
+        ) = if caps_ok {
+            (
+                http.get_rooms_setup(None).await.ok().map(|s| s.ready),
+                http.get_rooms_identity().await.ok().and_then(|i| i.words),
+                http.get_rooms_links().await.ok().map(|r| r.links),
+                http.get_rooms_drafts().await.ok(),
+                http.get_rooms_copies().await.ok(),
+                http.get_rooms_invites().await.ok(),
+                http.get_rooms_approvals().await.ok(),
+                http.get_waiting(None).await.ok(),
+            )
         } else {
-            false
-        };
-        let identity_words = if caps_ok {
-            http.get_rooms_identity()
-                .await
-                .ok()
-                .and_then(|i| i.words)
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let links = if caps_ok {
-            http.get_rooms_links()
-                .await
-                .map(|r| r.links)
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let drafts = if caps_ok {
-            http.get_rooms_drafts().await.unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let copies = if caps_ok {
-            http.get_rooms_copies().await.unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let invites = if caps_ok {
-            http.get_rooms_invites().await.unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let room_approvals = if caps_ok {
-            http.get_rooms_approvals().await.unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let waiting_raw = if caps_ok {
-            http.get_waiting(None).await.ok()
-        } else {
-            None
+            Default::default()
         };
 
         let mut copy_authorities = HashMap::new();
-        for copy in &copies {
-            if let Ok(log) = http.get_room_copy_log(&copy.room_id, 0, 1).await {
-                if !log.authority.gateway_id.is_empty() {
-                    copy_authorities.insert(copy.room_id.clone(), log.authority.gateway_id);
+        if let Some(ref copy_list) = copies {
+            for copy in copy_list {
+                if let Ok(log) = http.get_room_copy_log(&copy.room_id, 0, 1).await {
+                    if !log.authority.gateway_id.is_empty() {
+                        copy_authorities.insert(copy.room_id.clone(), log.authority.gateway_id);
+                    }
                 }
             }
         }
 
-        let session_ids: Vec<String> = sessions
-            .iter()
-            .map(|s| s.effective_id().to_string())
-            .filter(|id| !id.is_empty())
-            .collect();
-        let previews_map = if caps_ok && !session_ids.is_empty() {
-            http.post_latest_preview(&session_ids).await.ok()
-        } else {
-            None
-        };
+        if caps_ok && !discovered.is_empty() {
+            populate_profile_scoped_previews(&http, active_profiles.len() > 1, &mut discovered)
+                .await;
+        }
 
-        // A gateway whose identity is still unknown is asked again; older gateways keep failing.
-        let identity_known = {
-            let st = self.state.read().await;
-            st.gateways
-                .get(gateway_id)
-                .is_some_and(|gw| gw.instance_id.is_some())
-        };
         let described = if !identity_known && ws.is_session_authority() {
             ws.runtime_describe().await.ok()
         } else {
@@ -213,35 +226,58 @@ impl HomiesEngine {
             if let Some(desc) = &described {
                 gw_entry.apply_runtime_description(desc);
             }
-            if authority_gateway_id.is_some() {
-                gw_entry.authority_gateway_id = authority_gateway_id;
+            if caps_ok {
+                gw_entry.conduit_plugin_available = true;
             }
-            gw_entry.conduit_plugin_available = caps_ok;
-            gw_entry.rooms_supported = rooms_supported;
-            gw_entry.rooms_setup_ready = setup_ready;
-            gw_entry.identity_words = identity_words;
-            gw_entry.profiles = profiles;
-            gw_entry.profile_avatars = profile_avatars;
+            if let Some(ready) = setup_ready {
+                gw_entry.rooms_setup_ready = ready;
+            }
+            if let Some(words) = identity_words {
+                gw_entry.identity_words = words;
+            }
+            if let Ok(fetched_profiles) = profiles_res {
+                gw_entry.profiles = fetched_profiles;
+                gw_entry.profile_avatars = profile_avatars;
+            }
             if let Some(opts) = model_opts {
                 gw_entry.model_providers = opts.providers;
                 gw_entry.current_model = opts.model;
                 gw_entry.current_provider = opts.provider;
             }
-            gw_entry.seatable_profiles = seatable_profiles;
-            gw_entry.links = links;
-            gw_entry.sessions = sessions;
-            gw_entry.hosted_rooms = hosted_rooms;
-            gw_entry.room_states = room_states;
-            gw_entry.drafts = drafts;
-            gw_entry.copies = copies;
+            match discovery_status {
+                DiscoveryCompleteness::Complete => {
+                    gw_entry.sessions = sessions;
+                }
+                DiscoveryCompleteness::Partial => {
+                    merge_session_rows(&mut gw_entry.sessions, sessions);
+                }
+                DiscoveryCompleteness::AllFailed => {}
+            }
+            apply_hosted_rooms_fetch(gw_entry, hosted_fetch, fetched_room_states);
+            if let Some(l) = links {
+                gw_entry.links = l;
+            }
+            if let Some(d) = drafts {
+                gw_entry.drafts = d;
+            }
+            if let Some(c) = copies {
+                gw_entry.copies = c;
+            }
             gw_entry.copy_authorities.extend(copy_authorities);
-            gw_entry.invites = invites;
-            gw_entry.room_approvals = room_approvals;
-            gw_entry.waiting_raw = waiting_raw;
-            gw_entry.subagents = subagents;
+            if let Some(inv) = invites {
+                gw_entry.invites = inv;
+            }
+            if let Some(app) = room_approvals {
+                gw_entry.room_approvals = app;
+            }
+            if waiting_raw.is_some() {
+                gw_entry.waiting_raw = waiting_raw;
+            }
+            if let Some(subs) = subagents {
+                gw_entry.subagents = subs;
+            }
 
-            let migrations =
-                st.ingest_discovered_sessions(gateway_id, discovered, previews_map.as_ref());
+            let migrations = st.ingest_discovered_sessions(gateway_id, discovered, None);
             st.recompute_unified_rooms(&fleet);
             let reconcile_cids: Vec<String> = st
                 .direct_chats
@@ -265,185 +301,144 @@ impl HomiesEngine {
 
         Ok(())
     }
+}
 
-    /// Poll active open group room (every ~2s) via Host `groups.log`/`groups.state`
-    /// or Member `/rooms/copies/log`.
-    pub async fn sync_open_group_if_needed(&self) -> CoreResult<()> {
-        let open_id = self.state.read().await.open_conversation_id.clone();
-        let Some(cid) = open_id else {
-            return Ok(());
-        };
-        if !cid.starts_with("room:") {
-            return Ok(());
+fn merge_session_rows(existing: &mut Vec<SessionListRow>, fresh: Vec<SessionListRow>) {
+    let fresh_ids: HashSet<String> = fresh.iter().map(durable_session_id).collect();
+    let mut merged = fresh;
+    for prev in existing.drain(..) {
+        let id = durable_session_id(&prev);
+        if !id.is_empty() && !fresh_ids.contains(&id) {
+            merged.push(prev);
         }
-        self.sync_room_messages(&cid).await
+    }
+    *existing = merged;
+}
+
+async fn populate_profile_scoped_previews(
+    http: &homies_hermes::GatewayHttpClient,
+    multi_profile: bool,
+    discovered: &mut [DiscoveredSession],
+) {
+    let mut ids_by_profile: BTreeMap<Option<String>, Vec<String>> = BTreeMap::new();
+    let mut seen_by_profile: BTreeMap<Option<String>, HashSet<String>> = BTreeMap::new();
+    for item in discovered.iter() {
+        if multi_profile && item.profile.is_none() {
+            continue;
+        }
+        let sid = durable_session_id(&item.row);
+        let raw_sid = item
+            .runtime_session_id
+            .clone()
+            .unwrap_or_else(|| item.row.effective_id().to_string());
+        let seen = seen_by_profile.entry(item.profile.clone()).or_default();
+        let list = ids_by_profile.entry(item.profile.clone()).or_default();
+        for id in [sid, raw_sid] {
+            if !id.is_empty() && seen.insert(id.clone()) {
+                list.push(id);
+            }
+        }
     }
 
-    pub(crate) async fn sync_room_messages(&self, conv_id: &str) -> CoreResult<()> {
-        let room_meta = {
-            let st = self.state.read().await;
-            let room_id = conv_id.strip_prefix("room:").unwrap_or(conv_id);
-            st.rooms.iter().find(|r| r.room_id == room_id).cloned()
-        };
-        let Some(room) = room_meta else {
-            return Ok(());
-        };
-        let since_seq = self
-            .state
-            .read()
+    let mut responses: BTreeMap<Option<String>, serde_json::Value> = BTreeMap::new();
+    for (prof, ids) in ids_by_profile {
+        if let Ok(val) = http
+            .post_latest_preview_for_profile(&ids, prof.as_deref())
             .await
-            .room_cursors
-            .get(conv_id)
-            .copied()
-            .unwrap_or(0);
-
-        let (events, latest_seq, driver_state) = match room.transport {
-            RoomTransportKind::HostRpc => {
-                let ws = self.clone_ws(&room.primary_gateway_id).await?;
-                let st_res = ws.groups_state(&room.room_id, false, None).await.ok();
-                let log_res = ws
-                    .groups_log(&room.room_id, since_seq, Some(200), false, None)
-                    .await?;
-                (log_res.events, log_res.latest_seq, st_res)
-            }
-            RoomTransportKind::MemberCopy => {
-                let http = self.clone_http(&room.primary_gateway_id).await?;
-                let log_res = http
-                    .get_room_copy_log(&room.room_id, since_seq, 200)
-                    .await?;
-                (log_res.events, log_res.latest_seq, None)
-            }
-            RoomTransportKind::DraftOnly | RoomTransportKind::InvitePending => {
-                return Ok(());
-            }
-        };
-
-        let mut changed = false;
         {
-            let mut st = self.state.write().await;
-            if let Some(ds) = driver_state {
-                if let Some(gw) = st.gateways.get_mut(&room.primary_gateway_id) {
-                    gw.room_states.insert(room.room_id.clone(), ds);
-                }
-                let fleet = self.fleet.lock().expect("fleet lock").clone();
-                st.recompute_unified_rooms(&fleet);
-                changed = true;
-            }
-            if !events.is_empty() {
-                let list = st.room_messages.entry(conv_id.to_string()).or_default();
-                for ev in &events {
-                    if let Some(msg) = room_event_to_message(conv_id, ev, &room) {
-                        if !list.iter().any(|existing| existing.id == msg.id) {
-                            list.push(msg);
-                            changed = true;
-                        }
-                    }
-                }
-                list.sort_by_key(|m| m.seq);
-                st.room_cursors.insert(conv_id.to_string(), latest_seq);
-            }
+            responses.insert(prof, val);
         }
-        if changed {
-            self.emit_state().await;
+    }
+
+    for item in discovered.iter_mut() {
+        let Some(resp) = responses.get(&item.profile) else {
+            continue;
+        };
+        let sid = durable_session_id(&item.row);
+        let raw_sid = item
+            .runtime_session_id
+            .as_deref()
+            .unwrap_or_else(|| item.row.effective_id());
+        let map = resp
+            .get("sessions")
+            .and_then(serde_json::Value::as_object)
+            .or_else(|| resp.get("previews").and_then(serde_json::Value::as_object))
+            .or_else(|| resp.as_object());
+        let entry = map.and_then(|m| {
+            m.get(&sid)
+                .or_else(|| (!raw_sid.is_empty()).then(|| m.get(raw_sid)).flatten())
+        });
+        let text = entry
+            .and_then(|v| {
+                v.get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .or_else(|| v.as_str())
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(preview_text) = text {
+            item.row.preview = Some(preview_text);
         }
-        Ok(())
     }
 }
 
-pub(crate) fn room_event_to_message(
-    conv_id: &str,
-    ev: &RoomEvent,
-    room: &crate::room_aggregator::UnifiedRoomState,
-) -> Option<UnifiedMessage> {
-    let text = ev
-        .payload
-        .get("text")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-
-    let (role, sender_name, sender_handle, sender_gw, is_outgoing) = match ev.kind.as_str() {
-        "message.user" => {
-            let post_by = ev
-                .post
-                .as_ref()
-                .and_then(|p| p.get("by"))
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let name = post_by
-                .or_else(|| ev.actor.display_name.clone())
-                .unwrap_or_else(|| "You".to_string());
-            ("user".to_string(), name, None, None, true)
-        }
-        "message.member" => {
-            let member = room.members.iter().find(|m| m.member_id == ev.actor.id);
-            let handle = member
-                .map(|m| m.handle.clone())
-                .or_else(|| ev.actor.profile.clone())
-                .unwrap_or_else(|| ev.actor.id.clone());
-            let name = member
-                .map(|m| m.display_name.clone())
-                .or_else(|| ev.actor.display_name.clone())
-                .unwrap_or_else(|| handle.clone());
-            let gw = member.and_then(|m| m.gateway_label.clone());
-            ("assistant".to_string(), name, Some(handle), gw, false)
-        }
-        "room.created"
-        | "room.renamed"
-        | "room.members_changed"
-        | "room.stop_requested"
-        | "room.disbanded" => {
-            let sys_text = if text.is_empty() {
-                ev.kind.replace('.', " ")
+fn apply_hosted_rooms_fetch(
+    gw_entry: &mut crate::state::GatewayRuntimeState,
+    fetch: HostedRoomsFetch,
+    mut fetched_states: HashMap<String, GroupsStateResult>,
+) {
+    match fetch {
+        HostedRoomsFetch::Fetched {
+            complete,
+            driver,
+            authority_gateway_id,
+            seatable_profiles,
+            mut rooms,
+            mut owners,
+        } => {
+            gw_entry.rooms_supported = driver;
+            if authority_gateway_id.is_some() {
+                gw_entry.authority_gateway_id = authority_gateway_id;
+            }
+            gw_entry.seatable_profiles = seatable_profiles;
+            if complete {
+                for room in &rooms {
+                    if let Some(prev) = gw_entry.room_states.remove(&room.room_id) {
+                        fetched_states.entry(room.room_id.clone()).or_insert(prev);
+                    }
+                }
+                gw_entry.hosted_rooms = rooms;
+                gw_entry.hosted_room_owners = owners;
+                gw_entry.room_states = fetched_states;
             } else {
-                text.clone()
-            };
-            return Some(UnifiedMessage {
-                id: format!("room-ev:{}:{}", ev.room_id, ev.event_id),
-                conversation_id: conv_id.to_string(),
-                seq: ev.seq,
-                role: "system".to_string(),
-                sender_name: "Room".to_string(),
-                sender_handle: None,
-                sender_gateway_label: None,
-                is_outgoing: false,
-                text: sys_text,
-                reasoning: None,
-                tool_events: Vec::new(),
-                timestamp: ev.created_at as i64,
-                thread_id: None,
-                delivery_status: None,
-                event_kind: ev.kind.clone(),
-                ..UnifiedMessage::default()
-            });
+                let seen: HashSet<String> = rooms.iter().map(|r| r.room_id.clone()).collect();
+                for prev in gw_entry.hosted_rooms.drain(..) {
+                    if !seen.contains(&prev.room_id) {
+                        if let Some(prev_owner) = gw_entry.hosted_room_owners.get(&prev.room_id) {
+                            owners.insert(prev.room_id.clone(), prev_owner.clone());
+                        }
+                        rooms.push(prev);
+                    } else if gw_entry
+                        .hosted_room_owners
+                        .get(&prev.room_id)
+                        .zip(owners.get(&prev.room_id))
+                        .is_some_and(|(a, b)| a != b)
+                    {
+                        owners.insert(prev.room_id.clone(), HostedRoomOwner::Ambiguous);
+                    }
+                }
+                gw_entry.hosted_rooms = rooms;
+                gw_entry.hosted_room_owners = owners;
+                gw_entry.room_states.extend(fetched_states);
+            }
         }
-        _ => return None,
-    };
-
-    if text.is_empty() {
-        return None;
+        HostedRoomsFetch::Unsupported => {
+            gw_entry.rooms_supported = false;
+            gw_entry.hosted_rooms = Vec::<Room>::new();
+            gw_entry.hosted_room_owners.clear();
+            gw_entry.room_states.clear();
+        }
+        HostedRoomsFetch::Failed => {}
     }
-
-    Some(UnifiedMessage {
-        id: format!("room-ev:{}:{}", ev.room_id, ev.event_id),
-        conversation_id: conv_id.to_string(),
-        seq: ev.seq,
-        role,
-        sender_name,
-        sender_handle,
-        sender_gateway_label: sender_gw,
-        is_outgoing,
-        text,
-        reasoning: None,
-        tool_events: Vec::new(),
-        timestamp: ev.created_at as i64,
-        thread_id: ev
-            .payload
-            .get("thread_id")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        delivery_status: Some("delivered".to_string()),
-        event_kind: ev.kind.clone(),
-        ..UnifiedMessage::default()
-    })
 }

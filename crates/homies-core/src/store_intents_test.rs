@@ -27,6 +27,7 @@ fn sample_intent(
             text: "secret confidential prompt".to_string(),
             thread_id: None,
             profile: Some("yumeko".to_string()),
+            profile_bound: false,
             model: None,
             reasoning_effort: None,
             attachments: Vec::new(),
@@ -199,4 +200,55 @@ fn rekey_intents_updates_conversation_id_and_aad() {
     assert_eq!(rekeyed.payload.text, "secret confidential prompt");
     let untouched = store.load_intent("int-stay").unwrap().unwrap();
     assert_eq!(untouched.conversation_id, "dm:inst:other");
+}
+
+#[test]
+fn direct_send_binding_rejects_changed_model_effort_and_attachments() {
+    use crate::dto_views::AttachmentView;
+
+    let mut record = sample_intent(
+        "int-bind",
+        OutboundIntentKind::DirectSend,
+        "dm:inst:s1",
+        OutboundIntentStatus::FailedUnprocessed,
+        1_000,
+    );
+    record.payload.model = Some("gpt-5".to_string());
+    record.payload.reasoning_effort = Some("high".to_string());
+    record.payload.attachments = vec![AttachmentView {
+        path: "/cache/uuid-photo.png".to_string(),
+        mime: "image/png".to_string(),
+        name: Some("photo.png".to_string()),
+        size: Some(3),
+        url: None,
+    }];
+    let text = record.payload.text.clone();
+    let model = record.payload.model.clone();
+    let effort = record.payload.reasoning_effort.clone();
+    let same = vec![(
+        "photo.png".to_string(),
+        "image/png".to_string(),
+        vec![1, 2, 3],
+    )];
+
+    // The identical binding is accepted.
+    validate_direct_send_binding(&record, &text, &model, &effort, &same).unwrap();
+    // Changed model, effort, text, attachment identity, or attachment count are not.
+    assert!(validate_direct_send_binding(
+        &record,
+        &text,
+        &Some("other".to_string()),
+        &effort,
+        &same
+    )
+    .is_err());
+    assert!(validate_direct_send_binding(&record, &text, &model, &None, &same).is_err());
+    assert!(validate_direct_send_binding(&record, "changed", &model, &effort, &same).is_err());
+    let changed_bytes = vec![(
+        "photo.png".to_string(),
+        "image/png".to_string(),
+        vec![1, 2, 4, 5],
+    )];
+    assert!(validate_direct_send_binding(&record, &text, &model, &effort, &changed_bytes).is_err());
+    assert!(validate_direct_send_binding(&record, &text, &model, &effort, &[]).is_err());
 }

@@ -12,8 +12,8 @@ use crate::engine_config::norm_opt;
 use crate::error::{CoreError, CoreResult};
 use crate::instance_identity::direct_conversation_key;
 use crate::state::DirectChatRecord;
-use crate::store::ConversationPref;
 use crate::store_intents::{
+    classify_mutation_rpc_failure, validate_direct_send_binding, validate_session_create_binding,
     OutboundIntent, OutboundIntentKind, OutboundIntentPayload, OutboundIntentStatus,
 };
 
@@ -61,12 +61,51 @@ impl HomiesEngine {
         intent_id: Option<&str>,
     ) -> CoreResult<()> {
         let request_id = norm_opt(intent_id).unwrap_or_else(|| Uuid::new_v4().to_string());
+        let clean_profile = norm_opt(profile);
+        let clean_title = norm_opt(title).unwrap_or_default();
+        let clean_model = norm_opt(model);
+        let clean_effort = norm_opt(reasoning_effort);
+
         let Some(_flight) = self.try_claim_intent(&request_id) else {
+            if let Some(open) = self.state.read().await.open_intents.get(&request_id) {
+                validate_session_create_binding(
+                    open,
+                    gateway_id,
+                    &clean_profile,
+                    &clean_title,
+                    &clean_model,
+                    &clean_effort,
+                )?;
+            }
             return Ok(());
         };
-        if let Some(existing) = self.load_intent_record(&request_id).await? {
-            if !existing.payload.status.is_open() {
-                return Ok(());
+        if let Some(mut existing) = self.load_intent_record(&request_id).await? {
+            validate_session_create_binding(
+                &existing,
+                gateway_id,
+                &clean_profile,
+                &clean_title,
+                &clean_model,
+                &clean_effort,
+            )?;
+            match existing.payload.status {
+                OutboundIntentStatus::Completed => return Ok(()),
+                OutboundIntentStatus::FailedPreAdmission
+                    if existing.payload.failure_retryable == Some(true)
+                        && !existing.payload.wire_id.trim().is_empty() =>
+                {
+                    existing.payload.status = OutboundIntentStatus::Submitting;
+                    existing.updated_at = now_secs();
+                    self.persist_intent(&existing).await?;
+                    return self.execute_create_direct_chat(&mut existing).await;
+                }
+                _ => {
+                    return Err(CoreError::InvalidCommand(
+                        existing.payload.failure_reason.unwrap_or_else(|| {
+                            "session.create outcome is uncertain or not retryable".into()
+                        }),
+                    ));
+                }
             }
         }
         let mut intent = OutboundIntent {
@@ -77,10 +116,10 @@ impl HomiesEngine {
                 status: OutboundIntentStatus::Submitting,
                 gateway_id: Some(gateway_id.to_string()),
                 wire_id: request_id,
-                profile: norm_opt(profile),
-                model: norm_opt(model),
-                reasoning_effort: norm_opt(reasoning_effort),
-                text: norm_opt(title).unwrap_or_default(),
+                profile: clean_profile,
+                model: clean_model,
+                reasoning_effort: clean_effort,
+                text: clean_title,
                 ..Default::default()
             },
             updated_at: now_secs(),
@@ -95,6 +134,11 @@ impl HomiesEngine {
     ) -> CoreResult<()> {
         let gateway_id = intent.payload.gateway_id.clone().unwrap_or_default();
         let request_id = intent.payload.wire_id.clone();
+        if request_id.trim().is_empty() {
+            return Err(CoreError::InvalidCommand(
+                "session.create requires a non-empty idempotency key".into(),
+            ));
+        }
         let profile = intent.payload.profile.clone();
         let title = norm_opt(Some(&intent.payload.text));
         let model = intent.payload.model.clone();
@@ -125,24 +169,36 @@ impl HomiesEngine {
         {
             Ok(res) => res,
             Err(err) => {
-                intent.payload.status = OutboundIntentStatus::FailedPreAdmission;
+                let (status, retryable) = classify_mutation_rpc_failure(&err);
+                intent.payload.status = status;
                 intent.payload.failure_reason = Some(err.to_string());
-                intent.payload.failure_retryable = Some(true);
+                intent.payload.failure_retryable = Some(retryable);
                 intent.updated_at = now_secs();
                 self.persist_intent(intent).await?;
                 return Err(CoreError::Hermes(err));
             }
         };
-        let runtime_sid = res
+        let Some(runtime_sid) = res
             .get("session_id")
+            .or_else(|| res.get("id"))
             .and_then(Value::as_str)
-            .ok_or_else(|| {
-                CoreError::InvalidCommand("session.create returned no session_id".into())
-            })?
-            .to_string();
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            let msg = "session.create returned no session_id".to_string();
+            intent.payload.status = OutboundIntentStatus::Submitting;
+            intent.payload.failure_reason = Some(msg.clone());
+            intent.payload.failure_retryable = Some(false);
+            intent.updated_at = now_secs();
+            self.persist_intent(intent).await?;
+            return Err(CoreError::InvalidCommand(msg));
+        };
         let stored_sid = res
             .get("stored_session_id")
+            .or_else(|| res.get("session_key"))
             .and_then(Value::as_str)
+            .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(&runtime_sid)
             .to_string();
@@ -150,16 +206,30 @@ impl HomiesEngine {
         let conv_id = {
             let mut st = self.state.write().await;
             let conv_id = direct_conversation_key(&st.gateways, &io_gateway, &stored_sid);
-            st.direct_chats.entry(conv_id.clone()).or_insert_with(|| {
-                let mut chat =
-                    DirectChatRecord::new(&conv_id, &io_gateway, &stored_sid, &chat_title);
-                chat.runtime_session_id = Some(runtime_sid);
-                chat.profile = profile;
-                chat.model = model;
-                chat.reasoning_effort = reasoning_effort;
-                chat.updated_at = now_secs();
-                chat
+            if runtime_sid != stored_sid {
+                let staged_gw = format!("dm:{io_gateway}:{runtime_sid}");
+                let staged_canon = direct_conversation_key(&st.gateways, &io_gateway, &runtime_sid);
+                st.direct_aliases.insert(staged_gw, conv_id.clone());
+                st.direct_aliases.insert(staged_canon, conv_id.clone());
+            }
+            let chat = st.direct_chats.entry(conv_id.clone()).or_insert_with(|| {
+                DirectChatRecord::new(&conv_id, &io_gateway, &stored_sid, &chat_title)
             });
+            chat.runtime_session_id = Some(runtime_sid);
+            chat.needs_resubscribe = false;
+            if chat.title.is_empty() && !chat_title.is_empty() {
+                chat.title = chat_title;
+            }
+            if profile.is_some() {
+                chat.profile = profile;
+            }
+            if model.is_some() {
+                chat.model = model;
+            }
+            if reasoning_effort.is_some() {
+                chat.reasoning_effort = reasoning_effort;
+            }
+            chat.updated_at = now_secs();
             st.open_conversation_id = Some(conv_id.clone());
             conv_id
         };
@@ -183,11 +253,28 @@ impl HomiesEngine {
             ));
         }
         let intent_id = norm_opt(input.intent_id).unwrap_or_else(|| Uuid::new_v4().to_string());
+        let is_room = input.conversation_id.starts_with("room:");
         let Some(_flight) = self.try_claim_intent(&intent_id) else {
+            let st = self.state.read().await;
+            if let Some(open) = st.open_intents.get(&intent_id) {
+                let expected_kind = if is_room {
+                    OutboundIntentKind::GroupSend
+                } else {
+                    OutboundIntentKind::DirectSend
+                };
+                let open_conv = st.resolve_direct_id(&open.conversation_id);
+                let arg_conv = st.resolve_direct_id(input.conversation_id);
+                if open.kind != expected_kind || open_conv != arg_conv || open.payload.text != clean
+                {
+                    return Err(CoreError::InvalidCommand(
+                        "intent_id is already bound to a different target or message".into(),
+                    ));
+                }
+            }
             return Ok(());
         };
 
-        if input.conversation_id.starts_with("room:") {
+        if is_room {
             if !input.attachments.is_empty() {
                 return Err(CoreError::InvalidCommand(
                     "attachments are not supported in group chats yet".to_string(),
@@ -198,63 +285,58 @@ impl HomiesEngine {
                 .await;
         }
 
-        let existing = self.load_intent_record(&intent_id).await?;
-        if let Some(ref record) = existing {
-            match record.payload.status {
+        let target = self.direct_target(input.conversation_id).await?;
+        let conv_id = target.conversation_id.clone();
+        if let Some(record) = self.load_intent_record(&intent_id).await? {
+            let existing_conv = self
+                .state
+                .read()
+                .await
+                .resolve_direct_id(&record.conversation_id);
+            if existing_conv != conv_id {
+                return Err(CoreError::InvalidCommand(
+                    "intent_id is already bound to a different target or message".into(),
+                ));
+            }
+            let decoded = crate::attachments::decode_attachments(input.attachments)?;
+            validate_direct_send_binding(
+                &record,
+                clean,
+                &norm_opt(input.model),
+                &norm_opt(input.reasoning_effort),
+                &decoded,
+            )?;
+            return match record.payload.status {
                 OutboundIntentStatus::Queued
                 | OutboundIntentStatus::Admitted
                 | OutboundIntentStatus::Completed
-                | OutboundIntentStatus::Cancelled => return Ok(()),
-                OutboundIntentStatus::FailedPartial => {
-                    return Err(CoreError::InvalidCommand(
-                        "turn produced partial side effects; start a new prompt to retry".into(),
-                    ));
-                }
+                | OutboundIntentStatus::Cancelled => Ok(()),
+                OutboundIntentStatus::FailedPartial => Err(CoreError::InvalidCommand(
+                    "turn produced partial side effects; start a new prompt to retry".into(),
+                )),
                 OutboundIntentStatus::Submitting
                 | OutboundIntentStatus::FailedPreAdmission
-                | OutboundIntentStatus::FailedUnprocessed => {}
-            }
+                | OutboundIntentStatus::FailedUnprocessed => {
+                    self.retry_direct_intent(&conv_id, record).await
+                }
+            };
         }
 
-        let target = self.direct_target(input.conversation_id).await?;
-        let conv_id = target.conversation_id.clone();
-        let submission_id = existing
-            .as_ref()
-            .map(|r| r.payload.wire_id.clone())
-            .filter(|id| !id.is_empty())
-            .unwrap_or_else(|| intent_id.clone());
-
-        let stored = match existing
-            .as_ref()
-            .filter(|r| !r.payload.attachments.is_empty())
-        {
-            Some(prev) => prev.payload.attachments.clone(),
-            None => self.store_outgoing_attachments(input.attachments).await?,
-        };
-
+        let stored = self.store_outgoing_attachments(input.attachments).await?;
         let mut intent = OutboundIntent {
-            intent_id,
+            intent_id: intent_id.clone(),
             kind: OutboundIntentKind::DirectSend,
             conversation_id: conv_id.clone(),
             payload: OutboundIntentPayload {
                 status: OutboundIntentStatus::Submitting,
                 gateway_id: Some(target.gateway_id.clone()),
-                wire_id: submission_id,
-                admission_id: existing
-                    .as_ref()
-                    .and_then(|r| r.payload.admission_id.clone()),
+                wire_id: intent_id,
                 text: clean.to_string(),
-                thread_id: None,
                 profile: target.profile.clone(),
                 model: norm_opt(input.model),
                 reasoning_effort: norm_opt(input.reasoning_effort),
                 attachments: stored,
-                failure_reason: None,
-                failure_retryable: None,
-                partial_side_effects: false,
-                retry_of_admission_id: existing
-                    .as_ref()
-                    .and_then(|r| r.payload.retry_of_admission_id.clone()),
+                ..Default::default()
             },
             updated_at: now_secs(),
         };
@@ -282,8 +364,11 @@ impl HomiesEngine {
                 .cloned()
                 .ok_or_else(|| CoreError::NotFound(format!("group '{rid}' not found")))?;
             if room.transport == RoomTransportKind::HostRpc {
+                let profile = self
+                    .hosted_room_profile(&room.primary_gateway_id, rid)
+                    .await?;
                 let ws = self.clone_ws(&room.primary_gateway_id).await?;
-                let _ = ws.groups_stop(rid, None, None).await?;
+                let _ = ws.groups_stop(rid, None, profile.as_deref()).await?;
                 let _ = self.sync_room_messages(conversation_id).await;
             }
             return Ok(());
@@ -298,61 +383,6 @@ impl HomiesEngine {
         let _ = ws
             .session_interrupt(sid, target.execution_generation, target.profile.as_deref())
             .await?;
-        Ok(())
-    }
-
-    pub(crate) async fn toggle_pref(
-        &self,
-        conversation_id: &str,
-        pin: Option<bool>,
-        archive: Option<bool>,
-    ) -> CoreResult<()> {
-        let pref = {
-            let mut st = self.state.write().await;
-            let conversation_id = st.resolve_direct_id(conversation_id);
-            let entry =
-                st.prefs
-                    .entry(conversation_id.clone())
-                    .or_insert_with(|| ConversationPref {
-                        conversation_id,
-                        is_pinned: false,
-                        is_archived: false,
-                    });
-            if let Some(p) = pin {
-                entry.is_pinned = p;
-            }
-            if let Some(a) = archive {
-                entry.is_archived = a;
-            }
-            entry.clone()
-        };
-        self.store
-            .lock()
-            .expect("store lock")
-            .save_conversation_pref(&pref)?;
-        Ok(())
-    }
-
-    pub(crate) async fn set_conversation_draft(
-        &self,
-        conversation_id: &str,
-        text: &str,
-    ) -> CoreResult<()> {
-        let conversation_id = {
-            let mut st = self.state.write().await;
-            let conversation_id = st.resolve_direct_id(conversation_id);
-            if text.is_empty() {
-                st.drafts_text.remove(&conversation_id);
-            } else {
-                st.drafts_text
-                    .insert(conversation_id.clone(), text.to_string());
-            }
-            conversation_id
-        };
-        self.store
-            .lock()
-            .expect("store lock")
-            .save_draft(&conversation_id, text)?;
         Ok(())
     }
 }

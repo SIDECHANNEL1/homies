@@ -16,7 +16,8 @@ use crate::error::{CoreError, CoreResult};
 use crate::group_orchestrator::{ensure_linked_pair, orchestrate_create_group};
 use crate::room_aggregator::UnifiedRoomState;
 use crate::store_intents::{
-    OutboundIntent, OutboundIntentKind, OutboundIntentPayload, OutboundIntentStatus,
+    classify_mutation_rpc_failure, OutboundIntent, OutboundIntentKind, OutboundIntentPayload,
+    OutboundIntentStatus,
 };
 
 impl HomiesEngine {
@@ -87,16 +88,24 @@ impl HomiesEngine {
 
     pub(crate) async fn rename_group(&self, room_id: &str, name: &str) -> CoreResult<()> {
         let room = self.find_room(room_id).await?;
+        let profile = self
+            .hosted_room_profile(&room.primary_gateway_id, room_id)
+            .await?;
         let ws = self.clone_ws(&room.primary_gateway_id).await?;
         let eid = format!("rn-{}", Uuid::new_v4());
-        let _ = ws.groups_rename(room_id, &eid, name, None).await?;
+        let _ = ws
+            .groups_rename(room_id, &eid, name, profile.as_deref())
+            .await?;
         self.sync_one_gateway(&room.primary_gateway_id).await
     }
 
     pub(crate) async fn disband_group(&self, room_id: &str) -> CoreResult<()> {
         let room = self.find_room(room_id).await?;
+        let profile = self
+            .hosted_room_profile(&room.primary_gateway_id, room_id)
+            .await?;
         let ws = self.clone_ws(&room.primary_gateway_id).await?;
-        let _ = ws.groups_disband(room_id, None, None).await?;
+        let _ = ws.groups_disband(room_id, None, profile.as_deref()).await?;
         self.sync_one_gateway(&room.primary_gateway_id).await
     }
 
@@ -177,11 +186,6 @@ impl HomiesEngine {
         intent_id: &str,
     ) -> CoreResult<()> {
         let existing = self.load_intent_record(intent_id).await?;
-        if let Some(ref record) = existing {
-            if !record.payload.status.is_open() {
-                return Ok(());
-            }
-        }
         let room = {
             let st = self.state.read().await;
             let rid = conversation_id
@@ -193,6 +197,71 @@ impl HomiesEngine {
                 .cloned()
                 .ok_or_else(|| CoreError::NotFound(format!("group '{rid}' not found")))?
         };
+        if let Some(ref record) = existing {
+            if record.kind != OutboundIntentKind::GroupSend
+                || record.conversation_id != conversation_id
+                || record.payload.text != clean
+            {
+                return Err(CoreError::InvalidCommand(
+                    "intent_id is already bound to a different group target or message".into(),
+                ));
+            }
+            if !record.payload.status.is_open() {
+                return Ok(());
+            }
+            let can_retry_pre = record.payload.status == OutboundIntentStatus::FailedPreAdmission
+                && record.payload.failure_retryable == Some(true);
+            if !can_retry_pre {
+                if record.payload.status == OutboundIntentStatus::Submitting
+                    && record.payload.failure_retryable.is_none()
+                    && room.transport == RoomTransportKind::HostRpc
+                {
+                    // Verify on the route the failed attempt used, when one was recorded;
+                    // the room's current owner may have changed since that attempt.
+                    let verified = if record.payload.profile_bound {
+                        self.verify_hosted_group_event_absent_on_route(
+                            &room.primary_gateway_id,
+                            &room.room_id,
+                            &record.payload.wire_id,
+                            record.payload.profile.clone(),
+                        )
+                        .await
+                    } else {
+                        self.verify_hosted_group_event_absent(
+                            &room.primary_gateway_id,
+                            &room.room_id,
+                            &record.payload.wire_id,
+                        )
+                        .await
+                    };
+                    match verified {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            let mut done = record.clone();
+                            done.payload.status = OutboundIntentStatus::Completed;
+                            done.payload.failure_reason = None;
+                            done.updated_at = now_secs();
+                            self.persist_intent(&done).await?;
+                            let _ = self.sync_room_messages(conversation_id).await;
+                            return Ok(());
+                        }
+                        Err(_) => {
+                            return Err(CoreError::InvalidCommand(
+                                record.payload.failure_reason.clone().unwrap_or_else(|| {
+                                    "group send outcome is uncertain; cannot verify room log".into()
+                                }),
+                            ));
+                        }
+                    }
+                } else {
+                    return Err(CoreError::InvalidCommand(
+                        record.payload.failure_reason.clone().unwrap_or_else(|| {
+                            "group send outcome is uncertain or not retryable".into()
+                        }),
+                    ));
+                }
+            }
+        }
         let event_id = existing
             .as_ref()
             .map(|r| r.payload.wire_id.clone())
@@ -204,6 +273,10 @@ impl HomiesEngine {
             .or_else(|| norm_opt(thread_id))
             .unwrap_or_else(|| format!("thr-{intent_id}"));
 
+        let (bound_profile, profile_bound) = match existing.as_ref() {
+            Some(r) if r.payload.profile_bound => (r.payload.profile.clone(), true),
+            _ => (None, false),
+        };
         let mut intent = OutboundIntent {
             intent_id: intent_id.to_string(),
             kind: OutboundIntentKind::GroupSend,
@@ -214,6 +287,8 @@ impl HomiesEngine {
                 wire_id: event_id.clone(),
                 text: clean.to_string(),
                 thread_id: Some(tid.clone()),
+                profile: bound_profile,
+                profile_bound,
                 ..Default::default()
             },
             updated_at: now_secs(),
@@ -221,33 +296,77 @@ impl HomiesEngine {
         // Persist before any group RPC so retries reuse the same `u-{intent_id}` event id.
         self.persist_intent(&intent).await?;
 
-        let send_res: CoreResult<()> = match room.transport {
+        let (send_res, pre_send_err): (CoreResult<()>, bool) = match room.transport {
             RoomTransportKind::HostRpc => {
-                let ws = self.clone_ws(&room.primary_gateway_id).await?;
-                ws.groups_send(&room.room_id, Some(&event_id), clean, &tid, None)
+                let profile = match self
+                    .group_send_route(&mut intent, &room.primary_gateway_id, &room.room_id)
                     .await
-                    .map(|_| ())
-                    .map_err(CoreError::Hermes)
+                {
+                    Ok(p) => p,
+                    Err(err) => return Err(err),
+                };
+                match self.clone_ws(&room.primary_gateway_id).await {
+                    Ok(ws) => (
+                        ws.groups_send(
+                            &room.room_id,
+                            Some(&event_id),
+                            clean,
+                            &tid,
+                            profile.as_deref(),
+                        )
+                        .await
+                        .map(|_| ())
+                        .map_err(CoreError::Hermes),
+                        false,
+                    ),
+                    Err(err) => (Err(err), true),
+                }
             }
             RoomTransportKind::MemberCopy => {
-                let http = self.clone_http(&room.primary_gateway_id).await?;
-                http.post_room_copy_message(&room.room_id, &event_id, clean)
-                    .await
-                    .map(|_| ())
-                    .map_err(CoreError::Hermes)
+                match self.clone_http(&room.primary_gateway_id).await {
+                    Ok(http) => (
+                        http.post_room_copy_message(&room.room_id, &event_id, clean)
+                            .await
+                            .map(|_| ())
+                            .map_err(CoreError::Hermes),
+                        false,
+                    ),
+                    Err(err) => (Err(err), true),
+                }
             }
             _ => {
                 let msg = room
                     .subject_mismatch_notice
                     .unwrap_or_else(|| "Group is still starting; cannot send yet".to_string());
-                Err(CoreError::InvalidCommand(msg))
+                (Err(CoreError::InvalidCommand(msg)), false)
             }
         };
 
         if let Err(err) = send_res {
-            intent.payload.status = OutboundIntentStatus::FailedPreAdmission;
+            let (status, mut retryable) = if pre_send_err {
+                (OutboundIntentStatus::FailedPreAdmission, Some(true))
+            } else if matches!(
+                err,
+                CoreError::Hermes(homies_hermes::HermesError::RpcError { code: -32000, .. })
+            ) && room.transport == RoomTransportKind::HostRpc
+            {
+                (OutboundIntentStatus::Submitting, None)
+            } else if let CoreError::Hermes(ref h_err) = err {
+                let (s, r) = classify_mutation_rpc_failure(h_err);
+                (s, Some(r))
+            } else {
+                (OutboundIntentStatus::FailedPreAdmission, Some(false))
+            };
+            if status == OutboundIntentStatus::Submitting
+                && room.transport == RoomTransportKind::HostRpc
+            {
+                // Any uncertain hosted outcome (timeout, dropped socket, `-32000`) is
+                // reconciled against the room log on retry, never blindly replayed.
+                retryable = None;
+            }
+            intent.payload.status = status;
             intent.payload.failure_reason = Some(err.to_string());
-            intent.payload.failure_retryable = Some(true);
+            intent.payload.failure_retryable = retryable;
             intent.updated_at = now_secs();
             self.persist_intent(&intent).await?;
             return Err(err);
@@ -308,31 +427,6 @@ impl HomiesEngine {
         let http = self.clone_http(gateway_id).await?;
         let _ = http.delete_link(link_id).await?;
         let _ = self.sync_one_gateway(gateway_id).await;
-        Ok(())
-    }
-
-    pub(crate) async fn list_subagents(&self, gateway_id: &str) -> CoreResult<()> {
-        let ws = self.clone_ws(gateway_id).await?;
-        let subs = ws.subagent_list().await?;
-        let mut st = self.state.write().await;
-        if let Some(gw) = st.gateways.get_mut(gateway_id) {
-            gw.subagents = subs;
-        }
-        Ok(())
-    }
-
-    pub(crate) async fn tail_subagent(
-        &self,
-        gateway_id: &str,
-        subagent_id: &str,
-    ) -> CoreResult<()> {
-        let ws = self.clone_ws(gateway_id).await?;
-        let tail = ws.subagent_tail(subagent_id).await?;
-        self.emit(CoreEvent::SubagentTailReceived {
-            gateway_id: gateway_id.to_string(),
-            subagent_id: subagent_id.to_string(),
-            tail,
-        });
         Ok(())
     }
 

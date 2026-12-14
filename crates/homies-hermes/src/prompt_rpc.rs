@@ -1,15 +1,18 @@
 //! `prompt.submit` request building, admission receipts, and `prompt.receipt` reconciliation.
 //!
-//! The gateway rejects unknown params keys, so only fields declared by the Hermes wire contract
-//! are sent: the canonical (session-authority) shape carries `submission_id`, `input_id`,
-//! `surface`, `attachments`, and optional `queued`/`model_override` without an undeclared
-//! `profile` key; the legacy shape carries `session_id`, `text`, and `profile`.
+//! Both canonical and standalone gateways accept the shared routing `profile` key and optional
+//! `queued` flag. Canonical gateways additionally accept `submission_id`, `input_id`, `surface`,
+//! `attachments`, and an object `model_override` (`{"model": ...}`); standalone gateways reject
+//! those keys, so unsupported `attachments` or `model_override` requests fail explicitly rather
+//! than silently dropping caller intent.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::client::GatewayConnection;
 use crate::error::{HermesError, Result};
+use crate::io_loop::RpcOutcomeError;
+use crate::rpc_compat::{classify_pre_handler_mismatch, SessionDialect};
 
 /// Client surface reported on canonical submissions.
 pub const DESKTOP_SURFACE: &str = "desktop";
@@ -36,7 +39,7 @@ pub struct PromptSubmitRequest<'a> {
     pub model_override: Option<&'a str>,
 }
 
-/// Build contract-conforming `prompt.submit` params for a canonical or legacy gateway.
+/// Build contract-conforming `prompt.submit` params for a canonical or standalone gateway.
 pub fn build_prompt_submit_params(
     session_authority: bool,
     req: &PromptSubmitRequest<'_>,
@@ -45,6 +48,13 @@ pub fn build_prompt_submit_params(
         "session_id": req.session_id,
         "text": req.text,
     });
+    if let Some(profile) = req.profile.map(str::trim).filter(|s| !s.is_empty()) {
+        params["profile"] = Value::String(profile.to_string());
+    }
+    if req.queued {
+        params["queued"] = Value::Bool(true);
+    }
+    let clean_override = req.model_override.map(str::trim).filter(|s| !s.is_empty());
     if session_authority {
         params["surface"] = Value::String(DESKTOP_SURFACE.to_string());
         if let Some(sub) = req.submission_id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -56,11 +66,8 @@ pub fn build_prompt_submit_params(
                 HermesError::Protocol(format!("invalid prompt attachments: {err}"))
             })?;
         }
-        if req.queued {
-            params["queued"] = Value::Bool(true);
-        }
-        if let Some(model) = req.model_override.map(str::trim).filter(|s| !s.is_empty()) {
-            params["model_override"] = Value::String(model.to_string());
+        if let Some(model) = clean_override {
+            params["model_override"] = json!({ "model": model });
         }
     } else {
         if !req.attachments.is_empty() {
@@ -68,8 +75,10 @@ pub fn build_prompt_submit_params(
                 "attachments need a gateway that is the session authority".to_string(),
             ));
         }
-        if let Some(profile) = req.profile.map(str::trim).filter(|s| !s.is_empty()) {
-            params["profile"] = Value::String(profile.to_string());
+        if clean_override.is_some() {
+            return Err(HermesError::Protocol(
+                "per-turn model_override is not supported on standalone gateways".to_string(),
+            ));
         }
     }
     Ok(params)
@@ -315,10 +324,45 @@ fn id_of(value: Option<&Value>) -> Option<String> {
 }
 
 impl GatewayConnection {
-    /// Submit a user turn. Model and reasoning changes go through `config.set`, never here.
+    /// Submit a user turn, adapting to standalone schema only on a proven pre-handler field
+    /// validation mismatch and refusing to silently drop unsupported attachments or `model_override`.
     pub async fn prompt_submit(&self, req: &PromptSubmitRequest<'_>) -> Result<Value> {
-        let params = build_prompt_submit_params(self.is_session_authority(), req)?;
-        self.call_rpc("prompt.submit", Some(params)).await
+        let initial = self.effective_dialect();
+        let params = build_prompt_submit_params(initial == SessionDialect::Canonical, req)?;
+        match self.call_rpc_detailed("prompt.submit", Some(params)).await {
+            Ok(val) => Ok(val),
+            Err(RpcOutcomeError::Remote(rpc_err)) => {
+                if let Some(mismatch) = classify_pre_handler_mismatch(&rpc_err, "prompt.submit") {
+                    if initial == SessionDialect::Canonical
+                        && mismatch.peer_dialect == SessionDialect::Standalone
+                        && mismatch.has_any(&[
+                            "surface",
+                            "submission_id",
+                            "input_id",
+                            "attachments",
+                            "model_override",
+                        ])
+                    {
+                        self.set_learned_dialect(SessionDialect::Standalone);
+                        let retry = build_prompt_submit_params(false, req)?;
+                        return self.call_rpc("prompt.submit", Some(retry)).await;
+                    }
+                    if initial == SessionDialect::Standalone
+                        && mismatch.peer_dialect == SessionDialect::Canonical
+                        && mismatch.has_any(&["surface", "submission_id", "input_id"])
+                    {
+                        self.set_learned_dialect(SessionDialect::Canonical);
+                        let retry = build_prompt_submit_params(true, req)?;
+                        return self.call_rpc("prompt.submit", Some(retry)).await;
+                    }
+                }
+                Err(HermesError::RpcError {
+                    code: rpc_err.code,
+                    message: rpc_err.message,
+                })
+            }
+            Err(RpcOutcomeError::Transport(err)) => Err(err),
+        }
     }
 
     /// Query the gateway for the authoritative status and optional result of a prompt admission.

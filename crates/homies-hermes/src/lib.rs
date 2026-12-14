@@ -9,12 +9,15 @@ pub mod error;
 pub mod events;
 pub mod groups_rpc;
 pub mod groups_types;
+mod interactive_rpc;
 mod io_loop;
 mod profiles_rpc;
 pub mod prompt_rpc;
 pub mod protocol;
 pub mod registry;
+mod rpc_compat;
 pub mod runtime_rpc;
+mod session_list_rpc;
 pub mod session_rpc;
 pub mod session_types;
 pub mod ticket;
@@ -55,11 +58,15 @@ pub use registry::{
 };
 pub use runtime_rpc::RuntimeDescription;
 pub use session_rpc::{
-    build_session_create_params, build_session_interrupt_params, GatewayModelOptions,
-    GatewayModelProvider, ModelCapability, SessionCreatePlan, SessionListRow,
+    build_session_create_params, build_session_interrupt_params, ActiveSessionRow,
+    GatewayModelOptions, GatewayModelProvider, ModelCapability, SessionCreatePlan, SessionListRow,
+    CANONICAL_SESSION_LIST_MAX_LIMIT,
 };
 pub use ticket::{
     build_cookie_http_client, build_http_client, ensure_rustls_provider, mint_gateway_ticket,
     probe_gateway_health, HealthProbeStatus, TicketResponse, CONDUIT_CLIENT_HEADER,
     CONDUIT_PLATFORM_HEADER, SESSION_TOKEN_HEADER,
 };
+
+#[cfg(test)]
+mod strict_compat_ws_test;
