@@ -46,7 +46,9 @@ describe("Floating chrome and chat rhythm invariants", () => {
     expect(blurRule).toContain("backdrop-filter");
     expect(blurRule).toContain("mask-image");
     expect(blurRule).toContain("linear-gradient");
-    expect(blurRule).toContain("box-shadow: inset 0 -1px 0 var(--chrome-border)");
+    expect(blurRule).toContain("background: var(--glass-tint)");
+    expect(blurRule).toContain("backdrop-filter: var(--glass-blur)");
+    expect(blurRule).toContain("box-shadow: inset 0 -1px 0 var(--glass-hairline)");
     expect(blurRule).toMatch(/mask-image:\s*linear-gradient\([\s\S]*?#000 100%\s*\)/);
     expect(blurRule).not.toMatch(/mask-image:[\s\S]*?transparent 100%/);
 
@@ -56,7 +58,7 @@ describe("Floating chrome and chat rhythm invariants", () => {
     expect(styles["panels.css"] ?? "").toContain("var(--pane-chrome-height");
   });
 
-  it("re-enables a 10-16px native chrome scrim blur with grayscale tokens and reduced-transparency fallbacks", async () => {
+  it("re-enables the unified glass blur in native chrome with grayscale tokens and reduced-transparency fallbacks", async () => {
     const styles = await readStyleSheets();
     const layout = styles["layout.css"] ?? "";
     const tokens = styles["tokens.css"] ?? "";
@@ -69,24 +71,17 @@ describe("Floating chrome and chat rhythm invariants", () => {
     expect(nativeScrim).not.toMatch(/backdrop-filter:\s*none/);
     expect(nativeScrim).not.toMatch(/mask-image:\s*none/);
 
-    const webkitBlur = nativeScrim.match(
-      /-webkit-backdrop-filter:\s*blur\((\d+(?:\.\d+)?)px\)[^;]*!important/,
-    );
-    const stdBlur = nativeScrim.match(
-      /(?:^|\n)\s*backdrop-filter:\s*blur\((\d+(?:\.\d+)?)px\)[^;]*!important/,
-    );
-    expect(webkitBlur, "native scrim must set -webkit-backdrop-filter !important").not.toBeNull();
-    expect(stdBlur, "native scrim must set backdrop-filter !important").not.toBeNull();
-    const blurPx = Number(stdBlur?.[1]);
-    expect(blurPx).toBeGreaterThanOrEqual(10);
-    expect(blurPx).toBeLessThanOrEqual(16);
-    expect(Number(webkitBlur?.[1])).toBe(blurPx);
+    expect(nativeScrim).toContain("-webkit-backdrop-filter: var(--glass-blur) !important");
+    expect(nativeScrim).toContain("backdrop-filter: var(--glass-blur) !important");
+    expect(tokens).toContain("--glass-blur: blur(22px) saturate(1.12)");
+    expect(tokens).toContain("--glass-tint: rgba(55, 55, 55, 0.36)");
+    expect(tokens).toContain("--glass-hairline: rgba(235, 240, 248, 0.17)");
 
     // Native chrome scrim inherits the mask gradient and 1px bottom hairline from the base scrim.
     const baseScrim =
       layout.match(/\.pane-chrome::before,\n\.timeline-chrome::before \{([\s\S]*?)\n\}/)?.[1] ?? "";
     expect(baseScrim).toMatch(/mask-image:\s*linear-gradient\(/);
-    expect(baseScrim).toContain("box-shadow: inset 0 -1px 0 var(--chrome-border)");
+    expect(baseScrim).toContain("box-shadow: inset 0 -1px 0 var(--glass-hairline)");
 
     // Every chrome scrim, soft, and hairline RGBA token must be strictly neutral grayscale (R === G === B).
     const chromeRgbaMatches = [
