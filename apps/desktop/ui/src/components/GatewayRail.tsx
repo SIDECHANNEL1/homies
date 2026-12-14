@@ -69,6 +69,8 @@ export function GatewayRail({
           : IconOled;
 
   const railGateways = useMemo(() => dedupeGateways(gateways), [gateways]);
+  // In the glass theme active indicators are dark insets, not glass islands.
+  const registerActiveIslands = theme !== "glass";
 
   return (
     <aside
@@ -94,10 +96,10 @@ export function GatewayRail({
         <button
           type="button"
           className={scopeFilter === "all" ? "rail-tab-btn active" : "rail-tab-btn"}
-          data-glass-island={scopeFilter === "all" ? "active-rail-tab" : undefined}
-          data-glass-layer={scopeFilter === "all" ? "2" : undefined}
+          data-glass-island={registerActiveIslands && scopeFilter === "all" ? "active-rail-tab" : undefined}
+          data-glass-layer={registerActiveIslands && scopeFilter === "all" ? "2" : undefined}
           data-glass-variant="pill"
-          data-glass-interactive="true"
+          data-glass-interactive={registerActiveIslands && scopeFilter === "all" ? "true" : undefined}
           aria-label="All conversations"
           aria-pressed={scopeFilter === "all"}
           title="All conversations"
@@ -110,10 +112,10 @@ export function GatewayRail({
         <button
           type="button"
           className={scopeFilter === "direct" ? "rail-tab-btn active" : "rail-tab-btn"}
-          data-glass-island={scopeFilter === "direct" ? "active-rail-tab" : undefined}
-          data-glass-layer={scopeFilter === "direct" ? "2" : undefined}
+          data-glass-island={registerActiveIslands && scopeFilter === "direct" ? "active-rail-tab" : undefined}
+          data-glass-layer={registerActiveIslands && scopeFilter === "direct" ? "2" : undefined}
           data-glass-variant="pill"
-          data-glass-interactive="true"
+          data-glass-interactive={registerActiveIslands && scopeFilter === "direct" ? "true" : undefined}
           aria-label="Direct chats"
           aria-pressed={scopeFilter === "direct"}
           title="Direct chats"
@@ -126,10 +128,10 @@ export function GatewayRail({
         <button
           type="button"
           className={scopeFilter === "groups" ? "rail-tab-btn active" : "rail-tab-btn"}
-          data-glass-island={scopeFilter === "groups" ? "active-rail-tab" : undefined}
-          data-glass-layer={scopeFilter === "groups" ? "2" : undefined}
+          data-glass-island={registerActiveIslands && scopeFilter === "groups" ? "active-rail-tab" : undefined}
+          data-glass-layer={registerActiveIslands && scopeFilter === "groups" ? "2" : undefined}
           data-glass-variant="pill"
-          data-glass-interactive="true"
+          data-glass-interactive={registerActiveIslands && scopeFilter === "groups" ? "true" : undefined}
           aria-label="Multiplayer groups"
           aria-pressed={scopeFilter === "groups"}
           title="Multiplayer groups"
@@ -142,10 +144,10 @@ export function GatewayRail({
         <button
           type="button"
           className={scopeFilter === "needs" ? "rail-tab-btn active" : "rail-tab-btn"}
-          data-glass-island={scopeFilter === "needs" ? "active-rail-tab" : undefined}
-          data-glass-layer={scopeFilter === "needs" ? "2" : undefined}
+          data-glass-island={registerActiveIslands && scopeFilter === "needs" ? "active-rail-tab" : undefined}
+          data-glass-layer={registerActiveIslands && scopeFilter === "needs" ? "2" : undefined}
           data-glass-variant="pill"
-          data-glass-interactive="true"
+          data-glass-interactive={registerActiveIslands && scopeFilter === "needs" ? "true" : undefined}
           aria-label={
             health.pending_waiting > 0
               ? `Needs attention (${health.pending_waiting})`
@@ -183,10 +185,10 @@ export function GatewayRail({
                 key={gw.gateway_id}
                 type="button"
                 className={active ? "rail-gw-btn active" : "rail-gw-btn"}
-                data-glass-island={active ? "active-gw-tab" : undefined}
-                data-glass-layer={active ? "2" : undefined}
+                data-glass-island={registerActiveIslands && active ? "active-gw-tab" : undefined}
+                data-glass-layer={registerActiveIslands && active ? "2" : undefined}
                 data-glass-variant="pill"
-                data-glass-interactive="true"
+                data-glass-interactive={registerActiveIslands && active ? "true" : undefined}
                 title={`${gw.display_name} (${gw.connected ? "LIVE" : "OFFLINE"})`}
                 data-tooltip={`${gw.display_name} · ${gw.connected ? "LIVE" : "OFFLINE"}`}
                 aria-label={`Filter by ${gw.display_name}`}
@@ -238,8 +240,6 @@ export function GatewayRail({
           <button
             type="button"
             className={theme === "glass" ? "rail-icon-btn active" : "rail-icon-btn"}
-            data-glass-island={theme === "glass" ? "active-rail-glass" : undefined}
-            data-glass-layer={theme === "glass" ? "2" : undefined}
             data-glass-variant="pill"
             data-glass-interactive="true"
             title={

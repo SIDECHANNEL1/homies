@@ -125,6 +125,18 @@
   overflow: hidden;
 }
 
+/* Glass theme: glass edges are top/bottom hairlines only; side edges simply end. */
+:root[data-theme="glass"] .window-controls-island,
+:root[data-theme="glass"] .pane-rail,
+:root[data-theme="glass"] .pane-sidebar,
+:root[data-theme="glass"] .timeline-stage,
+:root[data-theme="glass"] .pane-console {
+  border-top: 1px solid var(--glass-hairline);
+  border-bottom: 1px solid var(--glass-hairline);
+  border-left: none;
+  border-right: none;
+}
+
 .pane-rail {
   background: var(--bg-rail);
   position: relative;

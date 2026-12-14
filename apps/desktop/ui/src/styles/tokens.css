@@ -391,6 +391,7 @@
   --glass-blur: blur(22px) saturate(1.12);
   --glass-tint: rgba(55, 55, 55, 0.36);
   --glass-hairline: rgba(235, 240, 248, 0.17);
+  --glass-inset: rgba(0, 0, 0, 0.6);
   --bg-subbar: transparent;
   --fill-1: transparent;
   --fill-2: transparent;

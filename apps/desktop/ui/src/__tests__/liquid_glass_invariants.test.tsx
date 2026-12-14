@@ -190,6 +190,64 @@ describe("Liquid Glass & Zero-Fill Invariants", () => {
     }
   });
 
+  it("keeps glass hairlines on top/bottom edges only and active insets opaque without touching other themes", async () => {
+    const files = await readAllCssFiles();
+    const css = Object.fromEntries(files.map((f) => [f.name, f.content]));
+
+    expect(css["tokens.css"]).toContain("--glass-inset: rgba(0, 0, 0, 0.6);");
+
+    const layoutGlassRule = css["layout.css"].match(
+      /:root\[data-theme="glass"\] \.window-controls-island,\n:root\[data-theme="glass"\] \.pane-rail,\n:root\[data-theme="glass"\] \.pane-sidebar,\n:root\[data-theme="glass"\] \.timeline-stage,\n:root\[data-theme="glass"\] \.pane-console \{([\s\S]*?)\n\}/,
+    )?.[1] ?? "";
+    expect(layoutGlassRule).toContain("border-top: 1px solid var(--glass-hairline);");
+    expect(layoutGlassRule).toContain("border-bottom: 1px solid var(--glass-hairline);");
+    expect(layoutGlassRule).toContain("border-left: none;");
+    expect(layoutGlassRule).toContain("border-right: none;");
+
+    const panelsGlassRule = css["panels.css"].match(
+      /:root\[data-theme="glass"\] \.composer-island \{([\s\S]*?)\n\}/,
+    )?.[1] ?? "";
+    expect(panelsGlassRule).toContain("border-top: 1px solid var(--glass-hairline);");
+    expect(panelsGlassRule).toContain("border-bottom: 1px solid var(--glass-hairline);");
+    expect(panelsGlassRule).toContain("border-left: none;");
+    expect(panelsGlassRule).toContain("border-right: none;");
+
+    // Unscoped base rules still carry the full perimeter border for dark/light/black themes.
+    expect(css["layout.css"]).toMatch(/\.pane-rail,\n\.pane-sidebar,\n\.timeline-stage,\n\.pane-console \{[^}]*border: 1px solid var\(--island-border\);/);
+    expect(css["panels.css"]).toMatch(/\.composer-island \{[^}]*border: 1px solid var\(--island-border\);/);
+    expect(css["layout.css"]).toMatch(/\.window-controls-island \{[^}]*border: 1px solid var\(--island-border\);/);
+
+    const sidebarGlassRule = css["sidebar.css"].match(
+      /:root\[data-theme="glass"\] \.chat-row\.active \{([\s\S]*?)\n\}/,
+    );
+    expect(sidebarGlassRule, "sidebar.css missing glass inset rule").not.toBeNull();
+
+    const railGlassRule = css["rail.css"].match(
+      /:root\[data-theme="glass"\] \.rail-tab-btn\.active,\n:root\[data-theme="glass"\] \.rail-gw-btn\.active,\n:root\[data-theme="glass"\] \.rail-icon-btn\.active \{([\s\S]*?)\n\}/,
+    );
+    expect(railGlassRule, "rail.css missing glass inset rule").not.toBeNull();
+
+    for (const rule of [sidebarGlassRule?.[1] ?? "", railGlassRule?.[1] ?? ""]) {
+      expect(rule).toContain("background: var(--glass-inset);");
+      expect(rule).toContain("border-color: transparent;");
+      expect(rule).toContain("box-shadow: none;");
+    }
+  });
+
+  it("keeps active chat row and rail tab glass-island registration in non-glass themes", async () => {
+    window.localStorage.setItem("homies-theme", "dark");
+    const bridge = new MacGlassMockBridge();
+    const { container } = await renderApp(bridge);
+
+    await waitFor(() => {
+      expect(document.documentElement.dataset.theme).toBe("dark");
+    });
+    const activeRow = container.querySelector(".chat-row.active");
+    expect(activeRow).toHaveAttribute("data-glass-island", "active-chat-row");
+    expect(activeRow).toHaveAttribute("data-glass-layer", "2");
+    expect(container.querySelector('[data-glass-island="active-rail-tab"]')).not.toBeNull();
+  });
+
   it("mounts stacked Layer 1..3 glass islands in glass theme and isolates per-gateway model catalogs", async () => {
     window.localStorage.setItem("homies-theme", "glass");
     const bridge = new MacGlassMockBridge();
@@ -203,8 +261,14 @@ describe("Liquid Glass & Zero-Fill Invariants", () => {
     const layer1Islands = container.querySelectorAll('[data-glass-layer="1"]');
     expect(layer1Islands.length).toBeGreaterThanOrEqual(4);
 
-    // Group room keeps Layer 2 selected chat row and hides 1:1 composer model trigger.
-    expect(container.querySelector('.chat-row.active[data-glass-layer="2"]')).not.toBeNull();
+    // Group room keeps the active chat row as a dark inset, not a Layer 2 glass island.
+    const activeRow = container.querySelector<HTMLElement>(".chat-row.active");
+    expect(activeRow).not.toBeNull();
+    expect(activeRow).not.toHaveAttribute("data-glass-island");
+    expect(activeRow).not.toHaveAttribute("data-glass-layer");
+    expect(container.querySelector('[data-glass-island="active-rail-tab"]')).toBeNull();
+    expect(container.querySelector('[data-glass-island="active-gw-tab"]')).toBeNull();
+    expect(container.querySelector('[data-glass-island="active-rail-glass"]')).toBeNull();
     expect(screen.queryByLabelText("Model and reasoning settings")).toBeNull();
 
     // Switch to m1n1 direct chat -> shows m1n1 gateway's Sibyl/Anthropic/Google models.

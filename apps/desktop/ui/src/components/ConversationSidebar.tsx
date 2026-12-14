@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import type { CSSProperties } from "react";
+import type { ThemeMode } from "../ipc/bridge";
 import type {
   CoreCommand,
   GatewayView,
@@ -21,6 +22,7 @@ interface ConversationSidebarProps {
   scopeFilter: ScopeFilter;
   gatewayFilterId: string | null;
   openConversationId: string | null;
+  theme: ThemeMode;
   onClearGatewayFilter: () => void;
   onOpenPalette: () => void;
   onOpenNewChat: () => void;
@@ -44,6 +46,7 @@ export function ConversationSidebar({
   scopeFilter,
   gatewayFilterId,
   openConversationId,
+  theme,
   onClearGatewayFilter,
   onOpenPalette,
   onOpenNewChat,
@@ -191,6 +194,8 @@ export function ConversationSidebar({
       <div className="chat-list-scroll" role="list" data-glass-clip="true">
         {filtered.map((conv) => {
           const isActive = conv.id === openConversationId;
+          // In the glass theme the selected row is a dark inset, not a glass island.
+          const registerAsIsland = isActive && theme !== "glass";
           const time = formatChatTime(conv.last_message_date);
           const convAvatar = resolveConversationAvatar(conv, gateways);
           const callCompatible = isConversationCallCompatible(conv, gateways);
@@ -213,10 +218,10 @@ export function ConversationSidebar({
               <button
                 type="button"
                 className={isActive ? "chat-row active" : "chat-row"}
-                data-glass-island={isActive ? "active-chat-row" : undefined}
-                data-glass-layer={isActive ? "2" : undefined}
+                data-glass-island={registerAsIsland ? "active-chat-row" : undefined}
+                data-glass-layer={registerAsIsland ? "2" : undefined}
                 data-glass-variant="pill"
-                data-glass-interactive={isActive ? "true" : undefined}
+                data-glass-interactive={registerAsIsland ? "true" : undefined}
                 onClick={() => void onDispatch({ command: "open_conversation", conversation_id: conv.id })}
               >
                 <Avatar
