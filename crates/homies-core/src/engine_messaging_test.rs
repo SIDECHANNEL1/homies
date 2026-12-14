@@ -879,10 +879,7 @@ async fn stored_unscoped_owner_is_rejected_once_gateway_has_multiple_profiles() 
         )
         .unwrap(),
     );
-    let (url, _log) = spawn_mock_gateway(|method, _| match method {
-        other => panic!("unexpected rpc {other}"),
-    })
-    .await;
+    let (url, _log) = spawn_mock_gateway(|method, _| panic!("unexpected rpc {method}")).await;
     attach_mock_gateway(&engine, "gw", &url).await;
 
     let profile = |name: &str| homies_hermes::ProfileInfo {
