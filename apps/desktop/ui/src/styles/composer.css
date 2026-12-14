@@ -1,4 +1,66 @@
-/* Compact Unified Composer Controls & Mobile-Aware Gateway Model/Reasoning Popover */
+/* Compact Unified Composer Controls & Floating Bottom Prompt Dock */
+.timeline-composer-dock {
+  position: absolute;
+  inset: auto 0 0 0;
+  z-index: 21;
+  display: flex;
+  flex-direction: column;
+  pointer-events: none;
+  -webkit-app-region: no-drag;
+}
+
+.timeline-composer-dock .composer-island {
+  position: relative;
+  z-index: 0;
+  pointer-events: auto;
+  background: transparent;
+}
+
+.timeline-composer-dock .composer-island::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  pointer-events: none;
+  background: var(--chrome-scrim);
+  -webkit-backdrop-filter: blur(20px) saturate(1.36);
+  backdrop-filter: blur(20px) saturate(1.36);
+}
+
+/* Native mode: no CSS backdrop-filter here. The native glass provides the
+   blur, and the global native-mode suppression in tokens.css must win. */
+:root[data-render-mode="native"] .timeline-composer-dock .composer-island::before {
+  background: var(--chrome-scrim-soft);
+}
+
+:root[data-reduce-transparency="true"] .timeline-composer-dock .composer-island::before,
+:root[data-reduce-transparency="true"] .composer-sheet {
+  background: var(--chrome-solid);
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .timeline-composer-dock .composer-island::before,
+  :root[data-render-mode="native"] .timeline-composer-dock .composer-island::before,
+  .composer-sheet {
+    background: var(--chrome-solid);
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .composer-sheet,
+  .composer-send-btn,
+  .composer-send-btn.ready:hover:not(:disabled) {
+    animation: none !important;
+    transition: none !important;
+    transform: none !important;
+  }
+}
+
 .composer-footer {
   display: flex;
   align-items: center;
