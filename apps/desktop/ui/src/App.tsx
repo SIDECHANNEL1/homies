@@ -11,6 +11,7 @@ import { GatewayRail } from "./components/GatewayRail";
 import { InspectorPane } from "./components/InspectorPane";
 import { ImageViewerHost } from "./components/ImageViewer";
 import { LockScreen } from "./components/LockScreen";
+import { LoomPanelSpike } from "./components/LoomPanelSpike";
 import { NewChatModal } from "./components/NewChatModal";
 import { NewGroupModal } from "./components/NewGroupModal";
 import { PersonaEditorModal } from "./components/PersonaEditorModal";
@@ -334,6 +335,7 @@ export function App({ bridge, floatingConversationId }: AppProps) {
       )}
 
       <ImageViewerHost />
+      {!isFloatingWindow && <LoomPanelSpike />}
 
       <PersonaEditorModal
         open={Boolean(personaTarget)}

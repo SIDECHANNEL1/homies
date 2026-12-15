@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod ipc;
+pub mod loom_panel;
 pub mod macos_glass;
 #[cfg(target_os = "macos")]
 pub mod macos_glass_env;
@@ -39,7 +40,11 @@ pub fn run() {
             homies_platform_capabilities,
             homies_glass_environment,
             homies_set_appearance,
-            homies_sync_glass_islands
+            homies_sync_glass_islands,
+            loom_panel::loom_panel_open,
+            loom_panel::loom_panel_set_frame,
+            loom_panel::loom_panel_set_visible,
+            loom_panel::loom_panel_close
         ])
         .setup(move |app| {
             let config = match app.path().app_local_data_dir() {
