@@ -234,6 +234,78 @@ describe("Liquid Glass & Zero-Fill Invariants", () => {
     }
   });
 
+  it("defines a light glass appearance whose composited luminance matches the measured iOS light tab bar", async () => {
+    const files = await readAllCssFiles();
+    const tokens = files.find((f) => f.name === "tokens.css")?.content ?? "";
+
+    const lightBlock = tokens.match(
+      /:root\[data-theme="glass"\]\[data-appearance="light"\] \{([\s\S]*?)\n\}/,
+    )?.[1] ?? "";
+    expect(lightBlock, "light glass appearance block missing").not.toBe("");
+    expect(lightBlock).toContain("color-scheme: light;");
+
+    const parseRgba = (block: string, token: string) => {
+      const m = block.match(new RegExp(`${token}:\\s*rgba\\((\\d+),\\s*(\\d+),\\s*(\\d+),\\s*([\\d.]+)\\)`));
+      expect(m, `${token} missing or not rgba()`).not.toBeNull();
+      return { r: Number(m?.[1]), g: Number(m?.[2]), b: Number(m?.[3]), a: Number(m?.[4]) };
+    };
+    const composite = (fg: { r: number; g: number; b: number; a: number }, bg: number) =>
+      fg.r * fg.a + bg * (1 - fg.a);
+
+    // Telegram light sample, white background: bar 248/255, pill 228-235 (0.88-0.97 of the bar).
+    const lightTint = parseRgba(lightBlock, "--glass-tint");
+    const lightBar = composite(lightTint, 255);
+    expect(lightBar).toBeGreaterThanOrEqual(235);
+    expect(lightBar).toBeLessThanOrEqual(252);
+    const lightInset = parseRgba(lightBlock, "--glass-inset");
+    const lightPill = composite(lightInset, lightBar);
+    expect(lightPill / lightBar).toBeGreaterThanOrEqual(0.88);
+    expect(lightPill / lightBar).toBeLessThanOrEqual(0.97);
+    const lightHairline = parseRgba(lightBlock, "--glass-hairline");
+    expect(lightHairline.r).toBe(lightHairline.b);
+
+    // Dark glass stays the measured dark material: bar ~20/255 on black, pill 0.25-0.65 of the bar.
+    const darkBlock = tokens.match(
+      /:root\[data-theme="glass"\],\s*:root\[data-render-mode="native"\] \{([\s\S]*?)\n\}/,
+    )?.[1] ?? "";
+    const darkTint = parseRgba(darkBlock, "--glass-tint");
+    const darkBar = composite(darkTint, 0);
+    expect(darkBar).toBeGreaterThanOrEqual(15);
+    expect(darkBar).toBeLessThanOrEqual(40);
+    const darkInset = parseRgba(darkBlock, "--glass-inset");
+    const darkPill = composite(darkInset, darkBar);
+    expect(darkPill / darkBar).toBeGreaterThanOrEqual(0.25);
+    expect(darkPill / darkBar).toBeLessThanOrEqual(0.65);
+
+    // Edge and separator tokens in the dark glass block are neutral grayscale.
+    for (const token of [
+      "--island-border",
+      "--island-specular",
+      "--control-shadow",
+      "--bubble-in-shadow",
+      "--bubble-out-shadow",
+      "--separator",
+      "--separator-strong",
+      "--border-subtle",
+      "--border-control",
+    ]) {
+      const line = darkBlock.match(new RegExp(`${token}:\\s*([^;]+);`))?.[1] ?? "";
+      expect(line, `${token} missing in glass block`).not.toBe("");
+      for (const [, r, g, b] of line.matchAll(/rgba\((\d+),\s*(\d+),\s*(\d+),/g)) {
+        expect([g, b], `${token} is not grayscale`).toEqual([r, r]);
+      }
+    }
+  });
+
+  it("publishes the system appearance on the root element", async () => {
+    const bridge = new MacGlassMockBridge();
+    await renderApp(bridge);
+    await waitFor(() => {
+      expect(["light", "dark"]).toContain(document.documentElement.dataset.appearance);
+    });
+    delete document.documentElement.dataset.appearance;
+  });
+
   it("keeps active chat row and rail tab glass-island registration in non-glass themes", async () => {
     window.localStorage.setItem("homies-theme", "dark");
     const bridge = new MacGlassMockBridge();

@@ -104,6 +104,12 @@
   box-shadow: none;
 }
 
+/* The inset is the whole selection signal in glass; the side bar is not
+   part of the measured tab-bar material and is removed. */
+:root[data-theme="glass"] .chat-row.active::before {
+  content: none;
+}
+
 .chat-row.active::before {
   content: "";
   position: absolute;

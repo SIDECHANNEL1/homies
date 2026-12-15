@@ -27,6 +27,16 @@ import "./styles/typing.css";
 import "./styles/tokens_windows.css";
 
 try {
+  document.documentElement.dataset.appearance = window.matchMedia(
+    "(prefers-color-scheme: light)",
+  ).matches
+    ? "light"
+    : "dark";
+} catch {
+  document.documentElement.dataset.appearance = "dark";
+}
+
+try {
   const storedTheme = window.localStorage.getItem("homies-theme");
   document.documentElement.dataset.theme =
     storedTheme === "light" ||

@@ -332,20 +332,20 @@
   --text-secondary: #b8bfcc;
   --text-muted: #8a92a1;
   --bubble-out-text: #f2f3f5;
-  --bubble-out-meta: rgba(226, 230, 238, 0.72);
+  --bubble-out-meta: rgba(232, 232, 232, 0.72);
   --bubble-out-link: #93c5fd;
 
-  --island-border: rgba(226, 232, 244, 0.16);
-  --island-specular: inset 0 1px 0 rgba(232, 238, 248, 0.18);
+  --island-border: rgba(232, 232, 232, 0.16);
+  --island-specular: inset 0 1px 0 rgba(240, 240, 240, 0.18);
   --island-shadow: 0 10px 30px rgba(0, 0, 0, 0.42), 0 1px 3px rgba(0, 0, 0, 0.28);
   --composer-shadow: 0 12px 34px rgba(0, 0, 0, 0.48), 0 1px 3px rgba(0, 0, 0, 0.26);
-  --control-shadow: inset 0 1px 0 rgba(232, 238, 248, 0.16), 0 1px 2px rgba(0, 0, 0, 0.32);
-  --bubble-in-shadow: inset 0 1px 0 rgba(232, 238, 248, 0.14), 0 2px 6px rgba(0, 0, 0, 0.34);
-  --bubble-out-shadow: inset 0 1px 0 rgba(232, 238, 248, 0.2), 0 3px 8px rgba(0, 0, 0, 0.36);
-  --separator: rgba(226, 232, 244, 0.11);
-  --separator-strong: rgba(226, 232, 244, 0.22);
-  --border-subtle: rgba(226, 232, 244, 0.11);
-  --border-control: rgba(226, 232, 244, 0.18);
+  --control-shadow: inset 0 1px 0 rgba(240, 240, 240, 0.16), 0 1px 2px rgba(0, 0, 0, 0.32);
+  --bubble-in-shadow: inset 0 1px 0 rgba(240, 240, 240, 0.14), 0 2px 6px rgba(0, 0, 0, 0.34);
+  --bubble-out-shadow: inset 0 1px 0 rgba(240, 240, 240, 0.2), 0 3px 8px rgba(0, 0, 0, 0.36);
+  --separator: rgba(232, 232, 232, 0.11);
+  --separator-strong: rgba(232, 232, 232, 0.22);
+  --border-subtle: rgba(232, 232, 232, 0.11);
+  --border-control: rgba(232, 232, 232, 0.18);
 
   --cta-bg: transparent;
   --cta-hover: transparent;
@@ -381,8 +381,8 @@
   --bg-popover: transparent;
   --overlay-surface: rgba(17, 20, 27, 0.82);
   --overlay-surface-soft: rgba(17, 20, 27, 0.66);
-  --overlay-border: rgba(226, 232, 244, 0.2);
-  --overlay-hover: rgba(226, 232, 244, 0.08);
+  --overlay-border: rgba(232, 232, 232, 0.2);
+  --overlay-hover: rgba(232, 232, 232, 0.08);
   --chrome-scrim: rgba(18, 18, 18, 0.46);
   --chrome-scrim-soft: rgba(18, 18, 18, 0.22);
   --chrome-border: rgba(232, 232, 232, 0.18);
@@ -413,17 +413,17 @@
   --bg-console: var(--glass-tint);
   --bg-composer-island: var(--glass-tint);
   --bg-input: rgba(8, 10, 14, 0.38);
-  --bg-selected: rgba(226, 232, 244, 0.12);
-  --bg-hover: rgba(226, 232, 244, 0.06);
-  --bg-active-row: rgba(226, 232, 244, 0.09);
-  --bg-bubble-in: rgba(226, 232, 244, 0.085);
-  --bg-bubble-out: rgba(226, 232, 244, 0.16);
+  --bg-selected: rgba(232, 232, 232, 0.12);
+  --bg-hover: rgba(232, 232, 232, 0.06);
+  --bg-active-row: rgba(232, 232, 232, 0.09);
+  --bg-bubble-in: rgba(232, 232, 232, 0.085);
+  --bg-bubble-out: rgba(232, 232, 232, 0.16);
   --bg-modal: rgba(17, 20, 27, 0.94);
   --bg-popover: rgba(20, 23, 30, 0.92);
-  --fill-1: rgba(226, 232, 244, 0.035);
-  --fill-2: rgba(226, 232, 244, 0.06);
-  --fill-3: rgba(226, 232, 244, 0.1);
-  --inset: rgba(226, 232, 244, 0.05);
+  --fill-1: rgba(232, 232, 232, 0.035);
+  --fill-2: rgba(232, 232, 232, 0.06);
+  --fill-3: rgba(232, 232, 232, 0.1);
+  --inset: rgba(232, 232, 232, 0.05);
   --scrim: rgba(0, 0, 0, 0.62);
   --chrome-scrim: rgba(14, 14, 14, 0.74);
   --chrome-scrim-soft: rgba(14, 14, 14, 0.38);
@@ -438,6 +438,66 @@
 :root[data-theme="glass"][data-render-mode="standard"] .composer-island {
   -webkit-backdrop-filter: var(--glass-blur);
   backdrop-filter: var(--glass-blur);
+}
+
+/* Liquid Glass, light appearance — the same single material measured against a
+   light background (iOS tab bars in light mode: bar luminance ~248/255 on white,
+   selected pill a slightly darker inset at ~0.92 of the bar). Only the glass
+   tokens, text and edge colours flip; the material itself (blur, one tint for
+   every surface, dark inset selection) is unchanged in structure. */
+:root[data-theme="glass"][data-appearance="light"] {
+  color-scheme: light;
+
+  --text-primary: #14161b;
+  --text-secondary: #434956;
+  --text-muted: #5d6574;
+  --bubble-out-text: #14161b;
+  --bubble-out-meta: rgba(20, 22, 27, 0.64);
+
+  --glass-tint: rgba(240, 240, 240, 0.72);
+  --glass-hairline: rgba(0, 0, 0, 0.1);
+  --glass-inset: rgba(0, 0, 0, 0.07);
+
+  --island-border: rgba(20, 22, 27, 0.11);
+  --island-specular: inset 0 1px 0 rgba(250, 250, 250, 0.55);
+  --island-shadow: 0 10px 30px rgba(20, 22, 27, 0.14), 0 1px 3px rgba(20, 22, 27, 0.1);
+  --composer-shadow: 0 12px 34px rgba(20, 22, 27, 0.16), 0 1px 3px rgba(20, 22, 27, 0.1);
+  --control-shadow: inset 0 1px 0 rgba(250, 250, 250, 0.5), 0 1px 2px rgba(20, 22, 27, 0.12);
+  --bubble-in-shadow: inset 0 1px 0 rgba(250, 250, 250, 0.45), 0 2px 6px rgba(20, 22, 27, 0.1);
+  --bubble-out-shadow: inset 0 1px 0 rgba(250, 250, 250, 0.5), 0 3px 8px rgba(20, 22, 27, 0.12);
+  --separator: rgba(20, 22, 27, 0.1);
+  --separator-strong: rgba(20, 22, 27, 0.2);
+  --border-subtle: rgba(20, 22, 27, 0.1);
+  --border-control: rgba(20, 22, 27, 0.16);
+
+  --overlay-surface: rgba(247, 249, 252, 0.92);
+  --overlay-surface-soft: rgba(247, 249, 252, 0.84);
+  --overlay-border: rgba(20, 22, 27, 0.16);
+  --overlay-hover: rgba(20, 22, 27, 0.06);
+  --chrome-scrim: rgba(230, 230, 230, 0.46);
+  --chrome-scrim-soft: rgba(230, 230, 230, 0.22);
+  --chrome-border: rgba(20, 20, 20, 0.13);
+  --chrome-solid: #e1e4eb;
+}
+
+:root[data-theme="glass"][data-appearance="light"][data-render-mode="standard"] {
+  --bg-input: rgba(20, 22, 27, 0.08);
+  --bg-selected: rgba(20, 22, 27, 0.07);
+  --bg-hover: rgba(20, 22, 27, 0.05);
+  --bg-active-row: rgba(20, 22, 27, 0.06);
+  --bg-bubble-in: rgba(20, 22, 27, 0.05);
+  --bg-bubble-out: rgba(20, 22, 27, 0.09);
+  --bg-modal: rgba(238, 240, 244, 0.94);
+  --bg-popover: rgba(240, 242, 246, 0.92);
+  --fill-1: rgba(20, 22, 27, 0.035);
+  --fill-2: rgba(20, 22, 27, 0.06);
+  --fill-3: rgba(20, 22, 27, 0.1);
+  --inset: rgba(20, 22, 27, 0.05);
+  --scrim: rgba(20, 22, 27, 0.32);
+  --chrome-scrim: rgba(228, 228, 228, 0.74);
+  --chrome-scrim-soft: rgba(228, 228, 228, 0.38);
+  --chrome-border: rgba(20, 20, 20, 0.13);
+  --chrome-solid: #e4e6ed;
 }
 
 :root[data-render-mode="native"],

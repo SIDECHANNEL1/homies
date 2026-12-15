@@ -34,8 +34,38 @@ function readStoredRenderMode(): RenderMode | null {
   }
 }
 
+export type AppearanceMode = "light" | "dark";
+
+function readSystemAppearance(): AppearanceMode {
+  try {
+    return window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+  } catch {
+    return "dark";
+  }
+}
+
 export function useThemeAndRenderMode(bridge: CoreBridge) {
   const [theme, setTheme] = useState<ThemeMode>(() => readStoredTheme());
+  const [appearance, setAppearance] = useState<AppearanceMode>(() => readSystemAppearance());
+
+  useEffect(() => {
+    document.documentElement.dataset.appearance = appearance;
+  }, [appearance]);
+
+  useEffect(() => {
+    let media: MediaQueryList;
+    try {
+      media = window.matchMedia("(prefers-color-scheme: light)");
+    } catch {
+      return;
+    }
+    const onChange = (event: MediaQueryListEvent) => {
+      setAppearance(event.matches ? "light" : "dark");
+    };
+    setAppearance(media.matches ? "light" : "dark");
+    media.addEventListener("change", onChange);
+    return () => media.removeEventListener("change", onChange);
+  }, []);
   const [renderMode, setRenderMode] = useState<RenderMode>(
     () => readStoredRenderMode() ?? "standard",
   );
@@ -158,6 +188,7 @@ export function useThemeAndRenderMode(bridge: CoreBridge) {
     theme,
     setTheme,
     cycleTheme,
+    appearance,
     renderMode,
     setRenderMode,
     toggleRenderMode,
