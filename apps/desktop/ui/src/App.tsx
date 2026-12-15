@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { CallHud } from "./components/CallHud";
 import { CallSheet } from "./components/CallSheet";
 import { CallWindow } from "./components/CallWindow";
@@ -61,12 +61,38 @@ export function App({ bridge, floatingConversationId }: AppProps) {
   } = store;
   const submit = store.dispatch;
   const submitStrict = store.dispatchStrict;
+  const dismissErrorRef = useRef(store.dismissError);
+  dismissErrorRef.current = store.dismissError;
+  const hiddenDispatchRef = useRef({ seq: 0, activeErrSeq: 0 });
 
   const dispatch = useCallback(
     async (command: CoreCommand) => {
       await submit(command);
     },
     [submit],
+  );
+
+  const sidebarDispatch = useCallback(
+    async (command: CoreCommand) => {
+      if (command.command !== "set_include_hidden_sessions") {
+        await submit(command);
+        return;
+      }
+      const st = hiddenDispatchRef.current;
+      const seq = ++st.seq;
+      st.activeErrSeq = 0;
+      try {
+        await submitStrict(command);
+      } catch (err) {
+        if (st.seq === seq) {
+          st.activeErrSeq = seq;
+        } else if (st.activeErrSeq === 0) {
+          dismissErrorRef.current();
+        }
+        throw err;
+      }
+    },
+    [submit, submitStrict],
   );
 
   const shellActive = Boolean(snapshot) && !snapshot?.locked;
@@ -260,7 +286,7 @@ export function App({ bridge, floatingConversationId }: AppProps) {
           onOpenNewGroup={() => setNewGroupOpen(true)}
           onStartCall={handleStartCall}
           onPopOutChat={handlePopOut}
-          onDispatch={dispatch}
+          onDispatch={sidebarDispatch}
         />
 
         <ChatTimeline
