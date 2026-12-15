@@ -17,6 +17,19 @@
   transition: border-color 140ms ease, box-shadow 140ms ease;
 }
 
+/* Glass theme: floating composer keeps only top/bottom hairlines. */
+:root[data-theme="glass"] .composer-island {
+  border-top: 1px solid var(--glass-hairline);
+  border-bottom: 1px solid var(--glass-hairline);
+  border-left: none;
+  border-right: none;
+}
+
+:root[data-theme="glass"] .composer-island:focus-within {
+  border-top-color: var(--separator-strong);
+  border-bottom-color: var(--separator-strong);
+}
+
 .composer-island.compact {
   padding: 8px 10px 8px 14px;
 }

@@ -60,6 +60,8 @@ pub fn dom_rect_to_appkit_rect(
 ///
 /// Layer 1 islands stay `Regular` except the ones that host the traffic lights: the `rail`
 /// island (main window) and the `window-controls` capsule of the detached call window.
+/// Everything at layer 2 and above always stays `Regular` so the composer, bubbles, rows and
+/// popovers share the same material as the primary panes instead of turning nearly clear.
 pub fn prefers_clear_glass_style(
     variant: &str,
     layer: u8,
@@ -73,7 +75,7 @@ pub fn prefers_clear_glass_style(
     match layer {
         0 => t < 0.15,
         1 => t < 0.25 && matches!(variant, "window-controls" | "rail"),
-        _ => t < 0.45,
+        _ => false,
     }
 }
 
@@ -105,8 +107,15 @@ mod tests {
         assert!(prefers_clear_glass_style("window", 0, 0.0, false));
         assert!(!prefers_clear_glass_style("window", 0, 0.4, false));
         assert!(!prefers_clear_glass_style("sidebar", 1, 0.0, false));
-        assert!(prefers_clear_glass_style("composer", 2, 0.3, false));
+        assert!(!prefers_clear_glass_style("composer", 2, 0.3, false));
+        assert!(!prefers_clear_glass_style("composer", 2, 0.0, false));
         assert!(!prefers_clear_glass_style("composer", 2, 0.0, true));
+        for layer in [2, 3] {
+            for variant in ["composer", "bubble", "row", "popover"] {
+                assert!(!prefers_clear_glass_style(variant, layer, 0.0, false));
+                assert!(!prefers_clear_glass_style(variant, layer, 0.4, false));
+            }
+        }
     }
 
     #[test]

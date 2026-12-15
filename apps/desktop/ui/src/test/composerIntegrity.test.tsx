@@ -252,6 +252,7 @@ describe("NewChatModal and ConversationSidebar session controls", () => {
         scopeFilter="all"
         gatewayFilterId={null}
         openConversationId="room:ops"
+        theme="dark"
         onClearGatewayFilter={vi.fn()}
         onOpenPalette={vi.fn()}
         onOpenNewChat={vi.fn()}

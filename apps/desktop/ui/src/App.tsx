@@ -253,6 +253,7 @@ export function App({ bridge, floatingConversationId }: AppProps) {
           scopeFilter={scopeFilter}
           gatewayFilterId={gatewayFilterId}
           openConversationId={openConversation?.id ?? null}
+          theme={theme}
           onClearGatewayFilter={() => setGatewayFilterId(null)}
           onOpenPalette={() => setPaletteOpen(true)}
           onOpenNewChat={() => setNewChatOpen(true)}

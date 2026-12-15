@@ -23,15 +23,19 @@
   z-index: -1;
   border-radius: inherit;
   pointer-events: none;
-  background: var(--chrome-scrim);
-  -webkit-backdrop-filter: blur(20px) saturate(1.36);
-  backdrop-filter: blur(20px) saturate(1.36);
+  background: var(--glass-tint);
+  box-shadow: inset 0 1px 0 var(--glass-hairline);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
 }
 
-/* Native mode: no CSS backdrop-filter here. The native glass provides the
-   blur, and the global native-mode suppression in tokens.css must win. */
+/* Native NSGlassEffectView sits behind the webview and cannot blur messages
+   scrolling inside the DOM. Re-enable the unified glass blur for the floating
+   composer island while inheriting the shared tint and top specular. */
 :root[data-render-mode="native"] .timeline-composer-dock .composer-island::before {
-  background: var(--chrome-scrim-soft);
+  background: var(--glass-tint);
+  -webkit-backdrop-filter: var(--glass-blur) !important;
+  backdrop-filter: var(--glass-blur) !important;
 }
 
 :root[data-reduce-transparency="true"] .timeline-composer-dock .composer-island::before,

@@ -97,6 +97,13 @@
   box-shadow: var(--island-specular), var(--control-shadow);
 }
 
+/* Glass theme: the selected row is a plain dark inset, not a glass island. */
+:root[data-theme="glass"] .chat-row.active {
+  background: var(--glass-inset);
+  border-color: transparent;
+  box-shadow: none;
+}
+
 .chat-row.active::before {
   content: "";
   position: absolute;

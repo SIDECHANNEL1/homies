@@ -125,6 +125,18 @@
   overflow: hidden;
 }
 
+/* Glass theme: glass edges are top/bottom hairlines only; side edges simply end. */
+:root[data-theme="glass"] .window-controls-island,
+:root[data-theme="glass"] .pane-rail,
+:root[data-theme="glass"] .pane-sidebar,
+:root[data-theme="glass"] .timeline-stage,
+:root[data-theme="glass"] .pane-console {
+  border-top: 1px solid var(--glass-hairline);
+  border-bottom: 1px solid var(--glass-hairline);
+  border-left: none;
+  border-right: none;
+}
+
 .pane-rail {
   background: var(--bg-rail);
   position: relative;
@@ -204,14 +216,10 @@
   inset: 0;
   z-index: -1;
   pointer-events: none;
-  background: linear-gradient(
-    to bottom,
-    var(--chrome-scrim-soft) 0%,
-    var(--chrome-scrim) 100%
-  );
-  box-shadow: inset 0 -1px 0 var(--chrome-border);
-  -webkit-backdrop-filter: blur(20px) saturate(1.4);
-  backdrop-filter: blur(20px) saturate(1.4);
+  background: var(--glass-tint);
+  box-shadow: inset 0 -1px 0 var(--glass-hairline);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
   -webkit-mask-image: linear-gradient(
     to bottom,
     var(--chrome-mask-top) 0%,
@@ -231,8 +239,8 @@
    chrome scrims only while inheriting the base tint, bottom hairline, and mask. */
 :root[data-render-mode="native"] .pane-chrome::before,
 :root[data-render-mode="native"] .timeline-chrome::before {
-  -webkit-backdrop-filter: blur(14px) saturate(1.18) !important;
-  backdrop-filter: blur(14px) saturate(1.18) !important;
+  -webkit-backdrop-filter: var(--glass-blur) !important;
+  backdrop-filter: var(--glass-blur) !important;
 }
 
 :root[data-reduce-transparency="true"] .pane-chrome::before,

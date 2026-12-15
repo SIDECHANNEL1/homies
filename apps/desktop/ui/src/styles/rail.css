@@ -191,6 +191,15 @@
   box-shadow: var(--island-specular), var(--control-shadow);
 }
 
+/* Glass theme: active rail indicators are plain dark insets, not glass islands. */
+:root[data-theme="glass"] .rail-tab-btn.active,
+:root[data-theme="glass"] .rail-gw-btn.active,
+:root[data-theme="glass"] .rail-icon-btn.active {
+  background: var(--glass-inset);
+  border-color: transparent;
+  box-shadow: none;
+}
+
 .rail-health-pill {
   padding: 3px 6px;
   border-radius: var(--radius-xs);

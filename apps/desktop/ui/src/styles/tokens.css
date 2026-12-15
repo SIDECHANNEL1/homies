@@ -387,6 +387,11 @@
   --chrome-scrim-soft: rgba(18, 18, 18, 0.22);
   --chrome-border: rgba(232, 232, 232, 0.18);
   --chrome-solid: #12141a;
+  /* Unified glass material: backdrop blur + light neutral tint + edge specular. */
+  --glass-blur: blur(22px) saturate(1.12);
+  --glass-tint: rgba(55, 55, 55, 0.36);
+  --glass-hairline: rgba(240, 240, 240, 0.18);
+  --glass-inset: rgba(0, 0, 0, 0.6);
   --bg-subbar: transparent;
   --fill-1: transparent;
   --fill-2: transparent;
@@ -402,11 +407,11 @@
    while standard mode must supply neutral translucent surfaces itself. Keep the same
    uncoloured glass system and avoid the "transparent box" failure. */
 :root[data-theme="glass"][data-render-mode="standard"] {
-  --bg-rail: rgba(14, 16, 22, 0.66);
-  --bg-sidebar: rgba(16, 19, 26, 0.58);
-  --bg-stage: rgba(18, 21, 28, 0.5);
-  --bg-console: rgba(17, 20, 27, 0.6);
-  --bg-composer-island: rgba(20, 23, 30, 0.74);
+  --bg-rail: var(--glass-tint);
+  --bg-sidebar: var(--glass-tint);
+  --bg-stage: var(--glass-tint);
+  --bg-console: var(--glass-tint);
+  --bg-composer-island: var(--glass-tint);
   --bg-input: rgba(8, 10, 14, 0.38);
   --bg-selected: rgba(226, 232, 244, 0.12);
   --bg-hover: rgba(226, 232, 244, 0.06);
@@ -431,8 +436,8 @@
 :root[data-theme="glass"][data-render-mode="standard"] .timeline-stage,
 :root[data-theme="glass"][data-render-mode="standard"] .pane-console,
 :root[data-theme="glass"][data-render-mode="standard"] .composer-island {
-  -webkit-backdrop-filter: blur(24px) saturate(1.06);
-  backdrop-filter: blur(24px) saturate(1.06);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
 }
 
 :root[data-render-mode="native"],
