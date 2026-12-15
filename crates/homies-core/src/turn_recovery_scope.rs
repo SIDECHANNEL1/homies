@@ -6,6 +6,7 @@ pub(super) struct ChatBaseline {
     pub(super) session_id: String,
     pub(super) profile: Option<String>,
     pub(super) gw_profile: Option<String>,
+    pub(super) baseline_epoch: Option<String>,
     pub(super) expected_epoch: Option<String>,
     generation: i64,
     pub(super) last_seq: i64,
@@ -14,18 +15,32 @@ pub(super) struct ChatBaseline {
     user_turns: usize,
 }
 
+fn clean_epoch(ep: Option<&str>) -> Option<String> {
+    ep.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+pub(super) fn epochs_known_differ(baseline: Option<&str>, remote: Option<&str>) -> bool {
+    match (clean_epoch(baseline), clean_epoch(remote)) {
+        (Some(a), Some(b)) => a != b,
+        _ => false,
+    }
+}
+
 impl ChatBaseline {
     pub(super) fn capture(st: &AppState, chat: &DirectChatRecord, ws: &GatewayConnection) -> Self {
         let gw = st.gateways.get(&chat.gateway_id);
-        let expected_epoch = chat
-            .replay_epoch
+        let baseline_epoch = clean_epoch(chat.replay_epoch.as_deref());
+        let expected_epoch = baseline_epoch
             .clone()
-            .or_else(|| gw.and_then(|g| g.replay_epoch.clone()))
-            .or_else(|| ws.ready_payload().replay_epoch.clone());
+            .or_else(|| clean_epoch(gw.and_then(|g| g.replay_epoch.as_deref())))
+            .or_else(|| clean_epoch(ws.ready_payload().replay_epoch.as_deref()));
         Self {
             session_id: chat.session_id.clone(),
             profile: chat.profile.clone(),
             gw_profile: gw.and_then(|g| g.profile_id.clone()),
+            baseline_epoch,
             expected_epoch,
             generation: chat.execution_generation,
             last_seq: chat.last_event_seq,
@@ -54,6 +69,11 @@ pub(super) fn real_intent_adm(i: &OutboundIntent) -> Option<String> {
         .cloned()
 }
 
+pub(super) fn intent_owns_chat_adm(i: &OutboundIntent, chat: &DirectChatRecord) -> bool {
+    let adm = real_intent_adm(i);
+    adm.is_some() && adm == chat.active_admission_id
+}
+
 pub(super) fn latest_active_intent(
     st: &AppState,
     conv: &str,
@@ -69,13 +89,44 @@ pub(super) fn latest_active_intent(
         .filter(|i| is_active_send_intent(i) && st.resolve_direct_id(&i.conversation_id) == conv)
         .max_by_key(|i| {
             (
+                intent_owns_chat_adm(i, chat),
                 Some(i.payload.wire_id.as_str()) == last_sub,
-                chat.active_admission_id.is_some()
-                    && i.payload.admission_id == chat.active_admission_id,
                 i.updated_at,
             )
         })
         .cloned()
+}
+
+pub(super) fn select_reconcile_target(
+    st: &AppState,
+    conv: &str,
+    chat: &DirectChatRecord,
+    timeout_intent: Option<&OutboundIntent>,
+) -> (Option<String>, Option<OutboundIntent>) {
+    if let Some(i) = timeout_intent {
+        return (real_intent_adm(i), Some(i.clone()));
+    }
+    let candidate = latest_active_intent(st, conv, chat);
+    let chat_adm = chat
+        .active_admission_id
+        .as_ref()
+        .filter(|a| {
+            !st.open_intents.values().any(|i| {
+                is_active_send_intent(i)
+                    && st.resolve_direct_id(&i.conversation_id) == conv
+                    && &i.payload.wire_id == *a
+                    && real_intent_adm(i).is_none()
+            })
+        })
+        .cloned();
+    match (chat_adm, candidate) {
+        (Some(ca), Some(i)) if real_intent_adm(&i).as_deref() == Some(ca.as_str()) => {
+            (Some(ca), Some(i))
+        }
+        (Some(ca), _) => (Some(ca), None),
+        (None, Some(i)) => (real_intent_adm(&i), Some(i)),
+        (None, None) => (None, None),
+    }
 }
 
 pub(super) fn snap_field<'a>(snap: &'a Value, key: &str) -> Option<&'a Value> {
@@ -185,6 +236,7 @@ pub(super) fn has_newer_turn(
     if pos.is_some_and(|idx| chat.messages[idx + 1..].iter().any(|m| m.role == "user")) {
         return true;
     }
+    let i_owns_adm = intent_owns_chat_adm(i, chat);
     st.open_intents.values().any(|o| {
         if o.intent_id == i.intent_id
             || !is_active_send_intent(o)
@@ -196,12 +248,14 @@ pub(super) fn has_newer_turn(
             .messages
             .iter()
             .rposition(|m| m.submission_id.as_deref() == Some(o.payload.wire_id.as_str()));
-        let owns_adm = chat.active_admission_id.is_some()
-            && o.payload.admission_id == chat.active_admission_id;
+        let o_owns_adm = intent_owns_chat_adm(o, chat);
         match (pos, o_pos) {
             (Some(a), Some(b)) => b > a,
-            (None, Some(_)) => o.updated_at >= i.updated_at,
-            _ => owns_adm && o.updated_at >= i.updated_at,
+            (None, Some(_)) => !i_owns_adm && o.updated_at >= i.updated_at,
+            _ => {
+                (o_owns_adm && o.updated_at >= i.updated_at)
+                    || (!i_owns_adm && o.updated_at > i.updated_at)
+            }
         }
     })
 }
@@ -218,11 +272,31 @@ pub(super) fn check_receipt(
         return (false, None);
     };
     let wire = intent.map(|i| i.payload.wire_id.as_str());
+    let i_adm = intent.and_then(real_intent_adm);
     if exp_adm.is_some_and(|e| r.admission_id.as_deref().is_some_and(|a| a != e)) {
         return (false, None);
     }
     if wire.is_some_and(|w| r.submission_id.as_deref().is_some_and(|s| s != w)) {
         return (false, None);
+    }
+    if let (Some(i), Some(r_adm)) = (intent, r.admission_id.as_deref()) {
+        if i_adm.as_deref().is_some_and(|a| a != r_adm) {
+            return (false, None);
+        }
+        if i_adm.is_none() {
+            let taken_by_intent = st.open_intents.values().any(|o| {
+                o.intent_id != i.intent_id
+                    && (real_intent_adm(o).as_deref() == Some(r_adm) || o.payload.wire_id == r_adm)
+            });
+            let taken_by_chat = chat.active_admission_id.as_deref() == Some(r_adm)
+                && r.submission_id.as_deref() != wire;
+            let taken_by_msg = chat.messages.iter().any(|m| {
+                m.admission_id.as_deref() == Some(r_adm) && m.submission_id.as_deref() != wire
+            });
+            if taken_by_intent || taken_by_chat || taken_by_msg {
+                return (false, None);
+            }
+        }
     }
     if r.execution_generation
         .is_some_and(|g| g < chat.execution_generation)
@@ -249,4 +323,55 @@ pub(super) fn check_receipt(
     } else {
         (false, None)
     }
+}
+
+pub(super) fn parse_snap_messages(conv: &str, snap: &Value) -> Vec<UnifiedMessage> {
+    snap_field(snap, "messages")
+        .and_then(Value::as_array)
+        .map(|rows| parse_history_rows(conv, rows))
+        .unwrap_or_default()
+}
+
+pub(super) fn has_usable_snap_messages(
+    snap_msgs: &[UnifiedMessage],
+    intent: Option<&OutboundIntent>,
+    real_adm: Option<&str>,
+    replied_ids: &[String],
+) -> bool {
+    if snap_msgs.is_empty() {
+        return false;
+    }
+    let is_outcome = |m: &UnifiedMessage| m.role == "assistant" || is_turn_error_row(m);
+    let start = match intent {
+        Some(i) => {
+            if let Some(at) = snap_msgs
+                .iter()
+                .rposition(|m| user_row_matches_intent(m, i, real_adm))
+            {
+                at + 1
+            } else if real_adm.is_none() {
+                return false;
+            } else if let Some(at) = snap_msgs.iter().rposition(|m| m.role == "user") {
+                if user_row_conflicts_intent(&snap_msgs[at], i, real_adm, replied_ids) {
+                    return false;
+                }
+                at + 1
+            } else {
+                return false;
+            }
+        }
+        None => match snap_msgs.iter().rposition(|m| m.role == "user") {
+            Some(at) => {
+                if real_adm.is_some()
+                    && snap_msgs[at].admission_id.is_some()
+                    && snap_msgs[at].admission_id.as_deref() != real_adm
+                {
+                    return false;
+                }
+                at + 1
+            }
+            None => 0,
+        },
+    };
+    snap_msgs[start..].iter().any(is_outcome)
 }
