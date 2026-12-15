@@ -122,7 +122,7 @@ async fn handle_http_ticket(
         ),
         _ => (
             "HTTP/1.1 401 Unauthorized",
-            json!({"error": "invalid session token"}).to_string(),
+            json!({"error": "untrusted-body-marker", "echo": token_header}).to_string(),
         ),
     };
 
@@ -466,15 +466,25 @@ async fn ticket_mint_enforces_header_and_rejects_401_403_and_empty() {
         .unwrap_err();
     assert!(matches!(
         err_401,
-        HermesError::TicketMintFailed { status: 401, .. }
+        HermesError::TicketMintFailed { status: 401, ref body }
+            if !body.contains("wrong-token") && !body.contains("untrusted-body-marker")
     ));
+
+    let client =
+        homies_hermes::GatewayHttpClient::new(endpoint.clone(), Default::default()).unwrap();
+    let cookie_error = client.mint_ws_ticket().await.unwrap_err();
+    assert!(
+        matches!(cookie_error, HermesError::TicketMintFailed { status: 401, ref body }
+        if !body.contains("untrusted-body-marker"))
+    );
 
     let err_403 = mint_gateway_ticket(&http, &endpoint, FORBIDDEN_SESSION_TOKEN)
         .await
         .unwrap_err();
     assert!(matches!(
         err_403,
-        HermesError::TicketMintFailed { status: 403, .. }
+        HermesError::TicketMintFailed { status: 403, ref body }
+            if !body.contains("profile access denied")
     ));
 
     let empty_state = Arc::new(MockGatewayState {
@@ -658,7 +668,10 @@ async fn full_gateway_lifecycle_streaming_prompts_and_fleet_rpcs() {
         .connect_with_ticket(&endpoint, "tkt-1")
         .await
         .unwrap_err();
-    assert!(matches!(reuse_err, HermesError::WebSocket(_)));
+    assert!(matches!(
+        reuse_err,
+        HermesError::AuthFailed { status: 401, ref body } if !body.contains("tkt-1")
+    ));
 
     // Graceful close marks client disconnected.
     conn.close().await.unwrap();

@@ -38,6 +38,7 @@ pub(crate) struct ConnectedGateway {
 /// UI-agnostic multi-gateway domain engine for the Homies Conduit wrapper.
 pub struct HomiesEngine {
     pub(crate) gateway_client: GatewayClient,
+    pub(crate) gateway_commands: AsyncMutex<()>,
     pub(crate) fleet: Mutex<FleetRegistry>,
     pub(crate) connections: AsyncMutex<HashMap<String, ConnectedGateway>>,
     pub(crate) keystore: Arc<dyn KeyStore>,
@@ -73,43 +74,21 @@ impl HomiesEngine {
             CoreCommand::UnlockWithPasscode { passcode } => {
                 self.handle_unlock_with_passcode(&passcode).await?
             }
-            CoreCommand::RegisterGateway {
-                endpoint,
-                secret,
-                cf_access_client_secret,
-            } => {
-                self.register_gateway(endpoint, &secret, cf_access_client_secret.as_deref())
-                    .await?;
+            CoreCommand::RegisterGateway { .. }
+            | CoreCommand::ImportConduitUri { .. }
+            | CoreCommand::AutoImportLocal
+            | CoreCommand::UpdateGateway { .. }
+            | CoreCommand::SetGatewayEnabled { .. }
+            | CoreCommand::TestGateway { .. }
+            | CoreCommand::UpdateGatewaySecret { .. }
+            | CoreCommand::RemoveGateway { .. }
+            | CoreCommand::ConnectGateway { .. }
+            | CoreCommand::DisconnectGateway { .. }
+            | CoreCommand::RefreshAll => {
+                if let Some(early_event) = self.dispatch_gateway_command(command).await? {
+                    return Ok(early_event);
+                }
             }
-            CoreCommand::ImportConduitUri {
-                uri,
-                gateway_id,
-                display_name,
-            } => {
-                self.import_conduit_uri(&uri, gateway_id.as_deref(), display_name.as_deref())
-                    .await?;
-            }
-            CoreCommand::AutoImportLocal => {
-                let _ = self.auto_import_local_sources().await?;
-            }
-            CoreCommand::UpdateGatewaySecret {
-                gateway_id,
-                secret,
-                cf_access_client_secret,
-            } => {
-                self.update_gateway_secret(
-                    &gateway_id,
-                    &secret,
-                    cf_access_client_secret.as_deref(),
-                )
-                .await?;
-            }
-            CoreCommand::RemoveGateway { gateway_id } => self.remove_gateway(&gateway_id).await?,
-            CoreCommand::ConnectGateway { gateway_id } => self.connect_gateway(&gateway_id).await?,
-            CoreCommand::DisconnectGateway { gateway_id } => {
-                self.disconnect_gateway(&gateway_id).await?;
-            }
-            CoreCommand::RefreshAll => self.refresh_all_gateways().await?,
             CoreCommand::SetupGatewayMultiplayer {
                 gateway_id,
                 profile,

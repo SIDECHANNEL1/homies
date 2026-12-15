@@ -36,17 +36,38 @@ describe("Monochrome themes, icon-only tabs, and UX dismissal behavior", () => {
     await renderApp();
 
     const rail = screen.getByLabelText("Gateways and Views");
-    const allTab = within(rail).getByRole("button", { name: "All conversations" });
-    const chatsTab = within(rail).getByRole("button", { name: "Direct chats" });
+    const allChatsTab = within(rail).getByRole("button", { name: "All chats" });
     const groupsTab = within(rail).getByRole("button", { name: "Multiplayer groups" });
     const needsTab = within(rail).getByRole("button", { name: /Needs attention/ });
 
-    expect(allTab.textContent?.trim()).toBe("");
-    expect(chatsTab.textContent?.trim()).toBe("");
+    expect(within(rail).queryByRole("button", { name: "All conversations" })).toBeNull();
+    expect(within(rail).queryByRole("button", { name: "Direct chats" })).toBeNull();
+    expect(allChatsTab.textContent?.trim()).toBe("");
     expect(groupsTab.textContent?.trim()).toBe("");
     // Needs tab only contains numeric badge ("2"), no text label
     expect(needsTab.textContent?.trim()).toBe("2");
-    expect(allTab.querySelector("svg")?.getAttribute("width")).toBe("21");
+    expect(allChatsTab.querySelector("svg")?.getAttribute("width")).toBe("21");
+
+    const sidebar = screen.getByLabelText("Conversations");
+    const modeSwitch = within(sidebar).getByRole("tablist", { name: "Conversations and agents" });
+    expect(within(modeSwitch).getByRole("tab", { name: "Chats" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(within(modeSwitch).getByRole("tab", { name: "Homies" })).toHaveAttribute(
+      "aria-selected",
+      "false",
+    );
+
+    fireEvent.click(groupsTab);
+    expect(
+      within(sidebar).queryByRole("tablist", { name: "Conversations and agents" }),
+    ).toBeNull();
+
+    fireEvent.click(allChatsTab);
+    expect(
+      within(sidebar).getByRole("tablist", { name: "Conversations and agents" }),
+    ).toBeInTheDocument();
   });
 
   it("toggles Command Palette with Cmd+K, dismisses on backdrop click, ignores inside-to-outside drag, and supports theme switching", async () => {
@@ -105,10 +126,11 @@ describe("Monochrome themes, icon-only tabs, and UX dismissal behavior", () => {
     await renderApp();
 
     fireEvent.click(screen.getByRole("button", { name: "Manage Gateways" }));
-    const gwDialog = await screen.findByRole("dialog", { name: "Manage Gateways" });
+    const gwDialog = await screen.findByRole("dialog", { name: "Settings" });
+    expect(within(gwDialog).getByRole("tabpanel", { name: "Gateways settings" })).toBeInTheDocument();
     fireEvent.mouseDown(gwDialog);
     fireEvent.click(gwDialog);
-    expect(screen.queryByRole("dialog", { name: "Manage Gateways" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "Settings" })).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "New 1:1 Chat" }));
     const chatDialog = await screen.findByRole("dialog", { name: "New 1:1 Chat" });

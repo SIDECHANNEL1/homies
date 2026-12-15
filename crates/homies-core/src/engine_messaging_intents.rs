@@ -18,7 +18,10 @@ use crate::message_merge::{
     build_optimistic_message, mark_submission_failed, mark_submission_pending,
     mark_submission_sent, next_seq, upsert_message,
 };
-use crate::store_intents::{classify_mutation_rpc_failure, OutboundIntent, OutboundIntentStatus};
+use crate::store_intents::{
+    classify_mutation_rpc_failure, completed_session_create_target, ensure_unlocked_intent_lookup,
+    sanitize_direct_create_id, OutboundIntent, OutboundIntentStatus,
+};
 
 /// Synchronous RAII claim preventing concurrent RPC dispatches for the same `intent_id`.
 pub(crate) struct IntentFlightGuard<'a> {
@@ -81,6 +84,25 @@ impl HomiesEngine {
             .lock()
             .expect("store lock")
             .load_intent(intent_id)
+    }
+
+    /// Resolve the conversation id for a completed `SessionCreate` matching `intent_id`.
+    pub async fn resolve_completed_session_create(
+        &self,
+        intent_id: &str,
+    ) -> CoreResult<Option<String>> {
+        ensure_unlocked_intent_lookup(self.state.read().await.locked)?;
+        let clean = intent_id.trim();
+        if clean.is_empty() {
+            return Ok(None);
+        }
+        let record = self.load_intent_record(clean).await?;
+        let Some(raw) = completed_session_create_target(record.as_ref(), clean) else {
+            return Ok(None);
+        };
+        let st = self.state.read().await;
+        ensure_unlocked_intent_lookup(st.locked)?;
+        Ok(sanitize_direct_create_id(&st.resolve_direct_id(raw)))
     }
 
     /// Adopt `PromptAdmission.session_id` onto the direct chat, re-keying `dm:{owner}:{sid}`

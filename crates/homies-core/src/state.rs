@@ -126,6 +126,12 @@ pub struct GatewayRuntimeState {
     pub session_authority: bool,
     /// The endpoint is on this machine, so it can read files from the local media cache.
     pub loopback: bool,
+    /// Non-secret flag indicating whether a gateway password/token is present in the keystore.
+    pub has_stored_secret: bool,
+    /// Only a fresh import may opt into connecting on first authentication.
+    pub awaiting_import_credentials: bool,
+    /// Non-secret flag indicating whether a Cloudflare Access client secret is present in the keystore.
+    pub has_cf_access_secret: bool,
     pub server_version: Option<String>,
     pub authenticated_user: Option<String>,
     pub authority_gateway_id: Option<String>,
@@ -167,6 +173,42 @@ impl GatewayRuntimeState {
             self.profile_id = desc.profile().map(str::to_string);
             self.authority_epoch = Some(desc.authority_epoch);
         }
+    }
+
+    /// Clear remote-discovered metadata when switching an endpoint to a different destination.
+    pub fn clear_remote_metadata(&mut self) {
+        self.instance_id = None;
+        self.last_known_instance_id = None;
+        self.profile_id = None;
+        self.authority_epoch = None;
+        self.session_authority = false;
+        self.server_version = None;
+        self.authenticated_user = None;
+        self.authority_gateway_id = None;
+        self.conduit_plugin_available = false;
+        self.rooms_supported = false;
+        self.rooms_setup_ready = false;
+        self.identity_words.clear();
+        self.profiles.clear();
+        self.profile_avatars.clear();
+        self.model_providers.clear();
+        self.current_model = None;
+        self.current_provider = None;
+        self.seatable_profiles.clear();
+        self.links.clear();
+        self.sessions.clear();
+        self.hosted_rooms.clear();
+        self.hosted_room_owners.clear();
+        self.room_states.clear();
+        self.drafts.clear();
+        self.copies.clear();
+        self.copy_authorities.clear();
+        self.invites.clear();
+        self.room_approvals.clear();
+        self.waiting_raw = None;
+        self.subagents.clear();
+        self.replay_epoch = None;
+        self.live_server_requests.clear();
     }
 }
 

@@ -3,6 +3,11 @@ import { isTauriEnvironment, type CoreBridge, type RenderMode, type ThemeMode } 
 
 const THEME_STORAGE_KEY = "homies-theme";
 const RENDER_MODE_STORAGE_KEY = "homies-render-mode";
+const MOTION_PREF_STORAGE_KEY = "homies-motion-pref";
+const REDUCE_TRANSPARENCY_STORAGE_KEY = "homies-reduce-transparency-pref";
+
+export type MotionPreference = "system" | "reduced";
+export type TransparencyPreference = "system" | "reduced";
 
 function parseTheme(raw: string | null | undefined): ThemeMode | null {
   if (raw === "light" || raw === "dark" || raw === "black" || raw === "glass") return raw;
@@ -34,10 +39,37 @@ function readStoredRenderMode(): RenderMode | null {
   }
 }
 
+function readStoredMotionPreference(): MotionPreference {
+  if (document.documentElement.dataset.reduceMotion === "true") return "reduced";
+  try {
+    return window.localStorage.getItem(MOTION_PREF_STORAGE_KEY) === "reduced"
+      ? "reduced"
+      : "system";
+  } catch {
+    return "system";
+  }
+}
+
+function readStoredTransparencyPreference(): TransparencyPreference {
+  try {
+    return window.localStorage.getItem(REDUCE_TRANSPARENCY_STORAGE_KEY) === "reduced"
+      ? "reduced"
+      : "system";
+  } catch {
+    return "system";
+  }
+}
+
 export function useThemeAndRenderMode(bridge: CoreBridge) {
   const [theme, setTheme] = useState<ThemeMode>(() => readStoredTheme());
   const [renderMode, setRenderMode] = useState<RenderMode>(
     () => readStoredRenderMode() ?? "standard",
+  );
+  const [motionPreference, setMotionPreference] = useState<MotionPreference>(() =>
+    readStoredMotionPreference(),
+  );
+  const [transparencyPreference, setTransparencyPreference] = useState<TransparencyPreference>(() =>
+    readStoredTransparencyPreference(),
   );
   const [supportsLiquidGlass, setSupportsLiquidGlass] = useState(false);
   const [glassEnv, setGlassEnv] = useState({ tint_amount: 0.35, reduce_transparency: false });
@@ -99,7 +131,6 @@ export function useThemeAndRenderMode(bridge: CoreBridge) {
             "--glass-tint-amount",
             String(env.tint_amount),
           );
-          document.documentElement.dataset.reduceTransparency = String(env.reduce_transparency);
         })
         .catch(() => {});
     };
@@ -137,6 +168,30 @@ export function useThemeAndRenderMode(bridge: CoreBridge) {
     }
   }, [renderMode]);
 
+  useEffect(() => {
+    if (motionPreference === "reduced") {
+      document.documentElement.dataset.reduceMotion = "true";
+    } else {
+      delete document.documentElement.dataset.reduceMotion;
+    }
+    try {
+      window.localStorage.setItem(MOTION_PREF_STORAGE_KEY, motionPreference);
+    } catch {
+      // Restricted webview storage can ignore persistence.
+    }
+  }, [motionPreference]);
+
+  useEffect(() => {
+    const effectiveReduced =
+      transparencyPreference === "reduced" || glassEnv.reduce_transparency;
+    document.documentElement.dataset.reduceTransparency = String(effectiveReduced);
+    try {
+      window.localStorage.setItem(REDUCE_TRANSPARENCY_STORAGE_KEY, transparencyPreference);
+    } catch {
+      // Restricted webview storage can ignore persistence.
+    }
+  }, [transparencyPreference, glassEnv.reduce_transparency]);
+
   const cycleTheme = useCallback(() => {
     setTheme((prev) => {
       if (prev === "light") return "dark";
@@ -144,7 +199,7 @@ export function useThemeAndRenderMode(bridge: CoreBridge) {
       if (prev === "black") return "glass";
       return "light";
     });
-  }, [supportsLiquidGlass]);
+  }, []);
 
   const toggleRenderMode = useCallback(() => {
     if (!supportsLiquidGlass) {
@@ -161,8 +216,15 @@ export function useThemeAndRenderMode(bridge: CoreBridge) {
     renderMode,
     setRenderMode,
     toggleRenderMode,
+    motionPreference,
+    setMotionPreference,
+    transparencyPreference,
+    setTransparencyPreference,
+    osReduceTransparency: glassEnv.reduce_transparency,
     supportsLiquidGlass,
     isMacOs,
-    glassEnvKey: `${glassEnv.tint_amount.toFixed(2)}:${String(glassEnv.reduce_transparency)}`,
+    glassEnvKey: `${glassEnv.tint_amount.toFixed(2)}:${String(
+      transparencyPreference === "reduced" || glassEnv.reduce_transparency,
+    )}`,
   };
 }

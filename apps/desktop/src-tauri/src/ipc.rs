@@ -105,6 +105,18 @@ pub async fn homies_dispatch(
 }
 
 #[tauri::command]
+pub async fn homies_resolve_session_create(
+    state: State<'_, ShellState>,
+    intent_id: String,
+) -> Result<Option<String>, String> {
+    state
+        .runtime()
+        .resolve_session_create(&intent_id)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
 pub async fn homies_read_identity_file(
     state: State<'_, ShellState>,
     gateway_id: String,

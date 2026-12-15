@@ -191,14 +191,22 @@ pub struct GatewayView {
     pub instance_id: Option<String>,
     pub display_name: String,
     pub base_http_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_profile: Option<String>,
     pub auth_mode: GatewayAuthMode,
     pub username: Option<String>,
     pub role_tag: Option<String>,
     pub accent_color: Option<String>,
     pub cf_access_client_id: Option<String>,
+    #[serde(default)]
+    pub has_stored_secret: bool,
+    #[serde(default)]
+    pub has_cf_access_secret: bool,
     pub enabled: bool,
     pub connected: bool,
     pub connecting: bool,
+    #[serde(default)]
+    pub loopback: bool,
     pub server_version: Option<String>,
     pub authenticated_user: Option<String>,
     pub authority_gateway_id: Option<String>,
@@ -221,6 +229,34 @@ pub struct GatewayView {
     pub group_count: usize,
     pub waiting_count: usize,
     pub last_error: Option<String>,
+}
+
+/// Non-persisting gateway connection test outcome.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayTestResult {
+    pub endpoint_id: String,
+    pub base_http_url: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authenticated_user: Option<String>,
+    pub conduit_plugin_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+    pub latency_ms: u64,
+    pub message: String,
+}
+
+/// Distinct save vs connection outcome emitted after gateway configuration updates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewaySaveOutcome {
+    pub gateway_id: String,
+    pub saved: bool,
+    pub connection_attempted: bool,
+    pub connected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -271,22 +271,22 @@ describe("Liquid Glass & Zero-Fill Invariants", () => {
     expect(container.querySelector('[data-glass-island="active-rail-glass"]')).toBeNull();
     expect(screen.queryByLabelText("Model and reasoning settings")).toBeNull();
 
-    // Switch to m1n1 direct chat -> shows m1n1 gateway's Sibyl/Anthropic/Google models.
+    // Switch to atlas direct chat -> shows atlas gateway's Cedar/Anthropic/Google models.
     const sidebar = screen.getByRole("complementary", { name: "Conversations" });
-    fireEvent.click(within(sidebar).getByText("m1n1 Workspace"));
+    fireEvent.click(within(sidebar).getByText("atlas Workspace"));
     const trigger = await screen.findByLabelText("Model and reasoning settings");
     fireEvent.click(trigger);
     const sheet = await screen.findByRole("dialog", { name: "Gateway model and reasoning selector" });
     expect(sheet.getAttribute("data-glass-layer")).toBe("3");
-    expect(within(sheet).getByText("group/makima")).toBeInTheDocument();
+    expect(within(sheet).getByText("group/swift")).toBeInTheDocument();
     expect(within(sheet).queryByText("qwen3-32b")).toBeNull();
 
-    // Switch to btcvps direct chat -> swaps cleanly to btcvps's own catalog without cross-gateway leak.
+    // Switch to boreal direct chat -> swaps cleanly to boreal's own catalog without cross-gateway leak.
     fireEvent.click(within(sidebar).getByText("VPS Honcho Check"));
     const vpsTrigger = await screen.findByLabelText("Model and reasoning settings");
     fireEvent.click(vpsTrigger);
     const vpsSheet = await screen.findByRole("dialog", { name: "Gateway model and reasoning selector" });
     expect(within(vpsSheet).getByText("qwen3-32b")).toBeInTheDocument();
-    expect(within(vpsSheet).queryByText("group/makima")).toBeNull();
+    expect(within(vpsSheet).queryByText("group/swift")).toBeNull();
   });
 });

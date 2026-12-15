@@ -7,7 +7,7 @@ export class MockIdentityStore {
     const agent = gateway?.profiles.find(p => p.name === profile);
     if (gateway?.connected && agent) {
       if (file === "SOUL.md") return { available: true, writable: true, content: agent.soul ?? "" };
-      if (gatewayId === "m1n1" && profile === "default") {
+      if (gatewayId === "atlas" && profile === "default") {
         if (file === "MEMORY.md") return { available: true, writable: false, content: "Homies desktop runs on Tauri v2 + React 19." };
         if (file === "USER.md") return { available: true, writable: false, content: "Prefers concise summaries." };
       }
