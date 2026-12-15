@@ -75,7 +75,7 @@ describe("Floating chrome and chat rhythm invariants", () => {
     expect(nativeScrim).toContain("backdrop-filter: var(--glass-blur) !important");
     expect(tokens).toContain("--glass-blur: blur(22px) saturate(1.12)");
     expect(tokens).toContain("--glass-tint: rgba(55, 55, 55, 0.36)");
-    expect(tokens).toContain("--glass-hairline: rgba(235, 240, 248, 0.17)");
+    expect(tokens).toContain("--glass-hairline: rgba(240, 240, 240, 0.18)");
 
     // Native chrome scrim inherits the mask gradient and 1px bottom hairline from the base scrim.
     const baseScrim =
