@@ -24,17 +24,9 @@ import "./styles/identity.css";
 import "./styles/call_window.css";
 import "./styles/effects.css";
 import "./styles/typing.css";
+import "./styles/settings.css";
+import "./styles/settings_gateways.css";
 import "./styles/tokens_windows.css";
-
-try {
-  document.documentElement.dataset.appearance = window.matchMedia(
-    "(prefers-color-scheme: light)",
-  ).matches
-    ? "light"
-    : "dark";
-} catch {
-  document.documentElement.dataset.appearance = "dark";
-}
 
 try {
   const storedTheme = window.localStorage.getItem("homies-theme");
@@ -54,6 +46,13 @@ try {
       document.documentElement.dataset.theme === "glass" && isTauriEnvironment()
         ? "native"
         : "standard";
+  }
+
+  if (window.localStorage.getItem("homies-motion-pref") === "reduced") {
+    document.documentElement.dataset.reduceMotion = "true";
+  }
+  if (window.localStorage.getItem("homies-reduce-transparency-pref") === "reduced") {
+    document.documentElement.dataset.reduceTransparency = "true";
   }
 } catch {
   document.documentElement.dataset.theme = "dark";

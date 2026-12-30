@@ -13,7 +13,7 @@ afterEach(() => {
 
 async function openDirectIdentityTab(
   bridge: MockCoreBridge = new MockCoreBridge(),
-  chatTitle = "m1n1 Workspace",
+  chatTitle = "atlas Workspace",
 ) {
   await renderApp(bridge);
   const sidebar = screen.getByRole("complementary", { name: "Conversations" });
@@ -142,7 +142,7 @@ describe("Muse-style Identity tab", () => {
       expect(within(editor2).getByText("Saved")).toBeInTheDocument();
     });
     expect(writes.mock.calls).toHaveLength(1);
-    expect(writes).toHaveBeenCalledWith("m1n1", "default", "SOUL.md", "Updated SOUL instructions.");
+    expect(writes).toHaveBeenCalledWith("atlas", "default", "SOUL.md", "Updated SOUL instructions.");
 
     // 3. A second identical save issues zero writes and closes cleanly.
     fireEvent.click(within(editor2).getByRole("button", { name: "Save" }));
@@ -244,7 +244,7 @@ describe("Muse-style Identity tab", () => {
     const personaCmds = commandsOf(bridge, "update_profile_persona");
     expect(personaCmds).toHaveLength(1);
     expect(personaCmds[0]).toMatchObject({
-      gateway_id: "m1n1",
+      gateway_id: "atlas",
       profile: "default",
       description: "Updated coordinator description",
     });
@@ -267,7 +267,7 @@ describe("Muse-style Identity tab", () => {
     const expandItem = within(inspector).getByRole("menuitem", { name: "Expand" });
     fireEvent.click(expandItem);
 
-    const lightbox = await screen.findByRole("dialog", { name: "m1n1 Main avatar preview" });
+    const lightbox = await screen.findByRole("dialog", { name: "atlas Main avatar preview" });
     const closeBtn = within(lightbox).getByRole("button", { name: "Close avatar preview" });
     expect(document.activeElement).toBe(closeBtn);
 
@@ -278,7 +278,7 @@ describe("Muse-style Identity tab", () => {
     // Escape dismisses the lightbox and restores focus.
     fireEvent.keyDown(window, { key: "Escape" });
     await waitFor(() => {
-      expect(screen.queryByRole("dialog", { name: "m1n1 Main avatar preview" })).toBeNull();
+      expect(screen.queryByRole("dialog", { name: "atlas Main avatar preview" })).toBeNull();
     });
     expect(document.activeElement).toBe(optionsBtn);
 
@@ -289,7 +289,7 @@ describe("Muse-style Identity tab", () => {
       const cmds = commandsOf(bridge, "update_profile_persona");
       expect(cmds).toContainEqual({
         command: "update_profile_persona",
-        gateway_id: "m1n1",
+        gateway_id: "atlas",
         profile: "default",
         avatar_data_url: null,
         clear_avatar: true,

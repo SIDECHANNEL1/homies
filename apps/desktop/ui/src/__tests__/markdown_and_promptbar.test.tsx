@@ -272,7 +272,7 @@ describe("Rich Markdown, Gateway Composer Popover, Burst Bubbles & Zero-Header S
     expect(screen.queryByLabelText("Model and reasoning settings")).toBeNull();
 
     const sidebar = screen.getByRole("complementary", { name: "Conversations" });
-    fireEvent.click(within(sidebar).getByText("m1n1 Workspace"));
+    fireEvent.click(within(sidebar).getByText("atlas Workspace"));
 
     const trigger = await screen.findByLabelText("Model and reasoning settings");
     fireEvent.click(trigger);
@@ -287,7 +287,7 @@ describe("Rich Markdown, Gateway Composer Popover, Burst Bubbles & Zero-Header S
     expect(configCmds).toContainEqual(
       expect.objectContaining({
         command: "set_session_config",
-        conversation_id: "dm:m1n1:sess-main",
+        conversation_id: "dm:atlas:sess-main",
         model: "claude-sonnet-4",
         provider: "anthropic",
       }),
@@ -295,7 +295,7 @@ describe("Rich Markdown, Gateway Composer Popover, Burst Bubbles & Zero-Header S
     expect(configCmds).toContainEqual(
       expect.objectContaining({
         command: "set_session_config",
-        conversation_id: "dm:m1n1:sess-main",
+        conversation_id: "dm:atlas:sess-main",
         reasoning_effort: "medium",
       }),
     );

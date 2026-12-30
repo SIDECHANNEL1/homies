@@ -5,7 +5,7 @@ import type {
   CoreEvent,
 } from "../types/core";
 import { sameGatewayDestination, validateGatewayBaseUrl } from "../utils/gatewayValidation";
-import { createImportedYumekoGateway } from "./mockHelpers";
+import { createImportedWillowGateway } from "./mockHelpers";
 
 export interface StoredMockSecretEntry {
   secret?: string;
@@ -249,7 +249,7 @@ export function executeMockGatewayAction(
 
     case "auto_import_local": {
       if (!snapshot.gateways.some((g) => g.gateway_id === "willow")) {
-        snapshot.gateways.push(createImportedYumekoGateway());
+        snapshot.gateways.push(createImportedWillowGateway());
       }
       emitState();
       return true;

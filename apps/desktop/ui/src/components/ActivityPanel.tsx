@@ -47,7 +47,7 @@ export function ActivityPanel({
   const [steerInputs, setSteerInputs] = useState<Record<string, string>>({});
 
   const workingConversations = conversations.filter((c) => c.working);
-  const defaultGwId = conversation?.gateway_id ?? gateways[0]?.gateway_id ?? "m1n1";
+  const defaultGwId = conversation?.gateway_id ?? gateways[0]?.gateway_id ?? "";
   const focusedSub = subagents.find((s) => s.id === focusedSubId) ?? null;
 
   const submitSteer = async (e: FormEvent, sub: SubagentInfo) => {
@@ -74,6 +74,7 @@ export function ActivityPanel({
           <button
             type="button"
             className="btn-subtle-action"
+            disabled={!defaultGwId}
             onClick={() =>
               void onDispatch({ command: "list_subagents", gateway_id: defaultGwId })
             }

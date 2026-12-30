@@ -325,11 +325,13 @@ export interface GatewaySaveOutcome {
   connection_error?: string | null;
 }
 
+export type SettingsSection = "gateways" | "appearance" | "security";
+
 export interface DirectContactTarget {
   gatewayId: string;
   profile: string;
 }
 
-export type SettingsSection = "gateways" | "appearance" | "security";
+export type DirtyBoxTab = "homies" | "chats";
 
-export type ScopeFilter = "all" | "direct" | "groups" | "needs";
+export type ScopeFilter = "dirty_box" | "groups" | "needs";

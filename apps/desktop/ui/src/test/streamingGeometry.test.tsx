@@ -13,12 +13,12 @@ function norm(css: string): string {
 
 function makeWorkingConversation(): UnifiedConversationSummary {
   return {
-    id: "dm:m1n1:s1",
+    id: "dm:atlas:s1",
     kind: "direct",
     title: "Live Turn",
-    gateway_id: "m1n1",
-    gateway_labels: ["m1n1"],
-    participating_gateway_ids: ["m1n1"],
+    gateway_id: "atlas",
+    gateway_labels: ["atlas"],
+    participating_gateway_ids: ["atlas"],
     profile: "default",
     session_id: "s1",
     is_own_fleet: true,

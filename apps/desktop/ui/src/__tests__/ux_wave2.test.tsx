@@ -20,18 +20,18 @@ describe("Homies UX Wave 2 Wiring", () => {
     const header = screen.getByTestId("timeline-header");
     const groupAvatar = within(header).getByLabelText("Ops Council group avatar");
     expect(groupAvatar.querySelector(".avatar-composite-grid")).not.toBeNull();
-    expect(within(header).queryByText("M1N1 Core")).toBeNull();
+    expect(within(header).queryByText("ATLAS Core")).toBeNull();
 
     const row2 = screen.getByTestId("msg-row-rm-2");
-    expect(within(row2).getByAltText("M1N1 Core avatar")).toHaveAttribute(
+    expect(within(row2).getByAltText("ATLAS Core avatar")).toHaveAttribute(
       "src",
       expect.stringContaining("data:image/svg+xml"),
     );
 
     // Switch to 1:1 chat -> header & composer & inspector resolve gateway.profile_avatars.
     const sidebar = screen.getByRole("complementary", { name: "Conversations" });
-    fireEvent.click(within(sidebar).getByText("m1n1 Workspace"));
-    expect(within(header).getByAltText("m1n1 Workspace avatar")).toHaveAttribute(
+    fireEvent.click(within(sidebar).getByText("atlas Workspace"));
+    expect(within(header).getByAltText("atlas Workspace avatar")).toHaveAttribute(
       "src",
       expect.stringContaining("data:image/svg+xml"),
     );
@@ -45,7 +45,7 @@ describe("Homies UX Wave 2 Wiring", () => {
     await renderApp(bridge);
 
     const sidebar = screen.getByRole("complementary", { name: "Conversations" });
-    fireEvent.click(within(sidebar).getByText("m1n1 Workspace"));
+    fireEvent.click(within(sidebar).getByText("atlas Workspace"));
 
     fireEvent.click(await screen.findByRole("button", { name: /Edit Persona/i }));
     const dialog = await screen.findByRole("dialog", { name: "Edit Agent Persona" });
@@ -121,10 +121,10 @@ describe("Homies UX Wave 2 Wiring", () => {
       await Promise.resolve();
     });
 
-    // Queue a ring for m1n1 and advance past 3.5s poll interval.
-    bridge.queueSimulatedRing("m1n1", {
+    // Queue a ring for atlas and advance past 3.5s poll interval.
+    bridge.queueSimulatedRing("atlas", {
       call_id: "poll-ring-1",
-      title: "m1n1 Workspace",
+      title: "atlas Workspace",
       reason: "Polled call ring",
       session_ids: ["sess-main"],
       created_at: 1,
@@ -146,7 +146,7 @@ describe("Homies UX Wave 2 Wiring", () => {
     const answers = commandsOf(bridge, "answer_conduit_call");
     expect(answers[0]).toMatchObject({
       command: "answer_conduit_call",
-      gateway_id: "m1n1",
+      gateway_id: "atlas",
       call_id: "poll-ring-1",
       hold_s: 300,
     });
@@ -178,8 +178,8 @@ describe("Homies UX Wave 2 Wiring", () => {
     act(() => {
       bridge.simulateIncomingCall({
         call_id: "ring-decline-1",
-        gateway_id: "m1n1",
-        title: "m1n1 Workspace",
+        gateway_id: "atlas",
+        title: "atlas Workspace",
         session_ids: ["sess-main"],
         reason: "Second ring",
       });
@@ -198,7 +198,7 @@ describe("Homies UX Wave 2 Wiring", () => {
     });
 
     // Settled missed ring is recorded once across repeated polls.
-    bridge.queueSimulatedRing("m1n1", {
+    bridge.queueSimulatedRing("atlas", {
       call_id: "ring-missed-1",
       status: "missed",
       state: "missed",
