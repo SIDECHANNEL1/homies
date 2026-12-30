@@ -13,8 +13,11 @@ use serde_json::Value;
 
 use crate::engine::HomiesEngine;
 use crate::error::CoreResult;
-use crate::message_merge::{retag_conversation, upsert_message};
+use crate::message_merge::retag_conversation;
 use crate::session_discovery::{durable_session_id, resolve_session_title, DiscoveredSession};
+use crate::state::session_visibility::{
+    chat_matches_discovered_sid, merge_direct_chat_records, profiles_compatible, SessionVisibility,
+};
 use crate::state::{AppState, DirectChatRecord, GatewayRuntimeState};
 use crate::store::ConversationPref;
 use crate::turn_complete::{seal_on_idle_row, unix_now};
@@ -114,10 +117,18 @@ pub(crate) fn accepts_stream_from(
 impl AppState {
     /// Map a conversation id the UI may still hold (keyed by an alias) to its canonical id.
     pub(crate) fn resolve_direct_id(&self, conversation_id: &str) -> String {
-        self.direct_aliases
-            .get(conversation_id)
-            .cloned()
-            .unwrap_or_else(|| conversation_id.to_string())
+        let mut current = conversation_id;
+        for _ in 0..8 {
+            match self
+                .direct_aliases
+                .get(current)
+                .filter(|next| next.as_str() != current)
+            {
+                Some(next) => current = next.as_str(),
+                None => break,
+            }
+        }
+        current.to_string()
     }
 
     /// Upsert direct chats for one gateway's session list under canonical keys, folding in any
@@ -141,16 +152,28 @@ impl AppState {
                 runtime_session_id: None,
             })
             .collect();
-        self.ingest_discovered_sessions(gateway_id, discovered, previews)
+        self.ingest_discovered_sessions_with_mode(gateway_id, discovered, previews, false)
     }
 
-    /// Upsert direct chats from cross-profile, `stored` + `live` discovered sessions.
+    #[cfg(test)]
     pub(crate) fn ingest_discovered_sessions(
         &mut self,
         gateway_id: &str,
         sessions: Vec<DiscoveredSession>,
         previews: Option<&Value>,
     ) -> Vec<KeyMigration> {
+        self.ingest_discovered_sessions_with_mode(gateway_id, sessions, previews, false)
+    }
+
+    /// Upsert direct chats while recording whether the query widened into hidden sessions.
+    pub(crate) fn ingest_discovered_sessions_with_mode(
+        &mut self,
+        gateway_id: &str,
+        sessions: Vec<DiscoveredSession>,
+        previews: Option<&Value>,
+        include_hidden: bool,
+    ) -> Vec<KeyMigration> {
+        let query_visibility = SessionVisibility::from_query(include_hidden);
         let io_gateway = canonical_gateway_id(&self.gateways, gateway_id);
         let mut aliases: Vec<String> = self
             .gateways
@@ -182,17 +205,38 @@ impl AppState {
                 .runtime_session_id
                 .unwrap_or_else(|| row.effective_id().to_string());
             let key = direct_conversation_key(&self.gateways, gateway_id, &sid);
+            let row_prof = item.profile.as_deref();
+            let key_compatible = self
+                .direct_chats
+                .get(&key)
+                .is_none_or(|c| profiles_compatible(c.profile.as_deref(), row_prof));
+            if !key_compatible {
+                continue;
+            }
             for alias in &aliases {
-                let legacy = format!("dm:{alias}:{sid}");
-                if legacy != key {
-                    migrations.extend(self.adopt_direct_chat(&legacy, &key));
-                }
-                if !raw_sid.is_empty() && raw_sid != sid {
-                    let staged = format!("dm:{alias}:{raw_sid}");
-                    if staged != key {
-                        migrations.extend(self.adopt_direct_chat(&staged, &key));
+                for cand in std::iter::once(sid.as_str())
+                    .chain((!raw_sid.is_empty()).then_some(raw_sid.as_str()))
+                    .chain(row.lineage_ids.iter().map(|s| s.trim()))
+                    .filter(|s| !s.is_empty())
+                {
+                    let legacy = format!("dm:{alias}:{cand}");
+                    if self.can_adopt_for_profile(&legacy, row_prof) {
+                        migrations.extend(self.adopt_direct_chat(&legacy, &key));
                     }
                 }
+            }
+            let extra_staged: Vec<String> = self
+                .direct_chats
+                .iter()
+                .filter(|(cid, chat)| {
+                    cid.as_str() != key
+                        && same_backend(&self.gateways, &chat.gateway_id, gateway_id)
+                        && chat_matches_discovered_sid(chat, &sid, &raw_sid, row_prof)
+                })
+                .map(|(cid, _)| cid.clone())
+                .collect();
+            for staged_cid in extra_staged {
+                migrations.extend(self.adopt_direct_chat(&staged_cid, &key));
             }
 
             let preview = previews
@@ -209,12 +253,14 @@ impl AppState {
                 .map(str::to_string)
                 .or_else(|| row.preview.clone().filter(|p| !p.trim().is_empty()));
             let title = resolve_session_title(&row);
+            let row_ts = row.last_active.or(row.started_at).unwrap_or(0.0) as i64;
+            let has_rows = row.message_count > 0 || row.live_message_count.unwrap_or(0) > 0;
             let chat = self.direct_chats.entry(key.clone()).or_insert_with(|| {
-                let mut chat = DirectChatRecord::new(&key, &io_gateway, &sid, &title);
-                chat.updated_at = row.started_at.unwrap_or(0.0) as i64;
-                chat.has_more = row.message_count > 0;
-                chat
+                let mut rec = DirectChatRecord::new(&key, &io_gateway, &sid, &title);
+                rec.visibility = query_visibility;
+                rec
             });
+            chat.visibility = chat.visibility.merge(query_visibility);
             chat.session_id = sid;
             // An unscoped row on a multi-profile gateway must not bind its runtime id
             // to a chat whose profile is already known to be a specific one.
@@ -253,23 +299,43 @@ impl AppState {
                 // The session is idle: end the turn, keeping whatever its stream delivered.
                 seal_on_idle_row(chat, now);
             }
+            chat.updated_at = chat.updated_at.max(row_ts);
+            chat.has_more |= chat.messages.is_empty() && has_rows;
             if row.model.is_some() {
                 chat.model = row.model;
             }
             if preview.is_some() {
                 chat.last_preview = preview;
             }
+            if (row.pinned == Some(true) || row.archived == Some(true))
+                && !self.prefs.contains_key(&key)
+            {
+                let pref = ConversationPref {
+                    conversation_id: key.clone(),
+                    is_pinned: row.pinned == Some(true),
+                    is_archived: row.archived == Some(true),
+                };
+                self.prefs.insert(key, pref);
+            }
         }
         migrations
     }
 
     /// Move everything keyed by `legacy` onto `canonical`: the chat record (messages merged,
-    /// never duplicated), pin/archive prefs, the draft, and the open-conversation pointer.
+    /// never duplicated), pin/archive prefs, the draft, open intents, and the open pointer.
     pub(crate) fn adopt_direct_chat(
         &mut self,
         legacy: &str,
         canonical: &str,
     ) -> Option<KeyMigration> {
+        if legacy == canonical {
+            return None;
+        }
+        for target in self.direct_aliases.values_mut() {
+            if target == legacy {
+                *target = canonical.to_string();
+            }
+        }
         self.direct_aliases
             .insert(legacy.to_string(), canonical.to_string());
         let mut persisted = false;
@@ -278,7 +344,7 @@ impl AppState {
             retag_conversation(&mut old.messages, legacy, canonical);
             old.conversation_id = canonical.to_string();
             match self.direct_chats.get_mut(canonical) {
-                Some(kept) => merge_chat(kept, old),
+                Some(kept) => merge_direct_chat_records(kept, old),
                 None => {
                     self.direct_chats.insert(canonical.to_string(), old);
                 }
@@ -303,7 +369,17 @@ impl AppState {
                 .or_insert(draft);
             persisted = true;
         }
-        if self.open_conversation_id.as_deref() == Some(legacy) {
+        for intent in self.open_intents.values_mut() {
+            if intent.conversation_id == legacy {
+                intent.conversation_id = canonical.to_string();
+                persisted = true;
+            }
+        }
+        if self
+            .open_conversation_id
+            .as_deref()
+            .is_some_and(|open| open != canonical && self.resolve_direct_id(open) == canonical)
+        {
             self.open_conversation_id = Some(canonical.to_string());
         }
         persisted.then(|| KeyMigration {
@@ -338,36 +414,6 @@ impl AppState {
     }
 }
 
-fn merge_chat(kept: &mut DirectChatRecord, old: DirectChatRecord) {
-    for msg in old.messages {
-        upsert_message(&mut kept.messages, msg);
-    }
-    if kept.runtime_session_id.is_none() && kept.gateway_id == old.gateway_id {
-        kept.runtime_session_id = old.runtime_session_id;
-    }
-    kept.profile = kept.profile.take().or(old.profile);
-    kept.model = kept.model.take().or(old.model);
-    kept.provider = kept.provider.take().or(old.provider);
-    kept.reasoning_effort = kept.reasoning_effort.take().or(old.reasoning_effort);
-    kept.last_preview = kept.last_preview.take().or(old.last_preview);
-    kept.running |= old.running;
-    kept.has_more |= old.has_more;
-    kept.updated_at = kept.updated_at.max(old.updated_at);
-    kept.execution_generation = kept.execution_generation.max(old.execution_generation);
-    kept.history_offset = kept.history_offset.max(old.history_offset);
-    kept.active_admission_id = kept.active_admission_id.take().or(old.active_admission_id);
-    kept.last_event_seq = kept.last_event_seq.max(old.last_event_seq);
-    kept.replay_epoch = kept.replay_epoch.take().or(old.replay_epoch);
-    kept.transcript_cursor = kept.transcript_cursor.take().or(old.transcript_cursor);
-    if kept.streaming_text.is_empty() && kept.streaming_thinking.is_empty() {
-        kept.streaming_text = old.streaming_text;
-        kept.streaming_thinking = old.streaming_thinking;
-    }
-    if kept.tool_events.is_empty() {
-        kept.tool_events = old.tool_events;
-    }
-}
-
 impl HomiesEngine {
     /// The alias that carries I/O for `gateway_id`'s Hermes instance (see the module docs).
     pub async fn canonical_gateway_id(&self, gateway_id: &str) -> String {
@@ -385,6 +431,9 @@ impl HomiesEngine {
         let st = self.state.read().await;
         let store = self.store.lock().expect("store lock");
         for migration in migrations {
+            if migration.from == migration.to {
+                continue;
+            }
             if let Some(pref) = st.prefs.get(&migration.to) {
                 store.save_conversation_pref(pref)?;
             }
@@ -393,6 +442,7 @@ impl HomiesEngine {
                 store.save_draft(&migration.to, draft)?;
             }
             store.delete_draft(&migration.from)?;
+            store.rekey_intents(&migration.from, &migration.to)?;
         }
         Ok(())
     }

@@ -75,6 +75,9 @@ pub enum CoreCommand {
         gateway_id: String,
     },
     RefreshAll,
+    SetIncludeHiddenSessions {
+        include_hidden: bool,
+    },
     SetupGatewayMultiplayer {
         gateway_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]

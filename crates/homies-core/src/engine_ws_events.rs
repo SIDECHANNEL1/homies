@@ -5,18 +5,15 @@ use std::sync::Arc;
 use homies_hermes::{GatewayEvent, ServerPromptRequest};
 use serde_json::Value;
 
-use crate::direct_waiting::{
-    matches_cancelled_request, server_request_matches_id,
-    server_request_to_waiting_item_for_gateway,
-};
+use crate::direct_waiting::{build_ws_item, matches_cancelled_request, server_request_matches_id};
 use crate::engine::HomiesEngine;
 use crate::engine_turn_reconcile::{upsert_tool_call, upsert_tool_result};
 use crate::instance_identity::{accepts_stream_from, find_direct_chat_mut, same_backend};
 use crate::state::{AppState, DirectChatRecord};
 use crate::turn_complete::{
-    admit_live_event, append_interim, apply_turn_complete, begin_turn, failure_reason,
-    is_failed_status, is_terminal_status, push_segment_break, seal_open_turn, unix_now,
-    TurnOutcome,
+    admit_live_event, append_interim, apply_turn_complete, begin_turn, completion_error,
+    failure_reason, is_failed_status, is_terminal_status, push_segment_break, seal_open_turn,
+    unix_now, TurnOutcome,
 };
 
 /// Follow-up work an applied event asks of the engine.
@@ -180,10 +177,12 @@ pub(crate) fn apply_gateway_event(
         } => {
             if let Some(chat) = stream_chat_mut(st, gateway_id, &sid) {
                 if let Some(seq) = receipt.event_seq {
+                    if seq > 0 && seq <= chat.last_event_seq {
+                        return fx;
+                    }
                     chat.last_event_seq = chat.last_event_seq.max(seq);
                 }
                 // Every status ends the turn; a failure also says why when it left no text.
-                let failed = error.is_some() || is_failed_status(&status);
                 apply_turn_complete(
                     chat,
                     TurnOutcome {
@@ -191,7 +190,7 @@ pub(crate) fn apply_gateway_event(
                         reasoning,
                         receipt: &receipt,
                         now,
-                        error: failed.then(|| failure_reason(error)),
+                        error: completion_error(&status, error),
                     },
                 );
                 fx.changed = true;
@@ -343,16 +342,20 @@ fn ingest_server_request(st: &mut AppState, gateway_id: &str, req: ServerPromptR
         .as_deref()
         .and_then(|s| find_direct_chat_mut(st, gateway_id, s))
         .map(|chat| chat.execution_generation);
+    let (mut item, active) = build_ws_item(gateway_id, gateway_id, &req, exec_gen);
+    st.waiting_items.retain(|w| w.id != item.id);
     if let Some(gw) = st.gateways.get_mut(gateway_id) {
         gw.live_server_requests.retain(|r| r.id != req.id);
-        gw.live_server_requests.push(req.clone());
+        if active {
+            gw.live_server_requests.push(req);
+        }
     }
-    let mut item =
-        server_request_to_waiting_item_for_gateway(gateway_id, gateway_id, &req, exec_gen);
+    if !active {
+        return true;
+    }
     if let Some(cid) = item.conversation_id.take() {
         item.conversation_id = Some(st.resolve_direct_id(&cid));
     }
-    st.waiting_items.retain(|w| w.id != item.id);
     st.waiting_items.push(item);
     true
 }

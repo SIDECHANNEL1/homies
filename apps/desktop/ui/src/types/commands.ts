@@ -34,6 +34,7 @@ export type CoreCommand =
   | { command: "connect_gateway"; gateway_id: string }
   | { command: "disconnect_gateway"; gateway_id: string }
   | { command: "refresh_all" }
+  | { command: "set_include_hidden_sessions"; include_hidden: boolean }
   | {
       command: "setup_gateway_multiplayer";
       gateway_id: string;

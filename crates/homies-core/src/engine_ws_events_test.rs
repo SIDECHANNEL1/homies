@@ -9,6 +9,9 @@ use serde_json::json;
 use super::*;
 use crate::dto_views::WaitingItemKind;
 use crate::state::GatewayRuntimeState;
+use crate::turn_reconcile::{
+    parse_replay_events, reconcile_direct_turn, AuthoritativeTurnState as State,
+};
 
 const CHAT: &str = "dm:inst:s1";
 const OTHER_CHAT: &str = "dm:inst:s2";
@@ -347,4 +350,98 @@ fn request_cancelled_removes_matching_waiting_card() {
     assert!(fx.changed);
     assert!(st.waiting_items.is_empty());
     assert!(st.gateways["local"].live_server_requests.is_empty());
+}
+
+#[test]
+fn parsed_terminal_events_agree_live_and_on_replay() {
+    let done = State::Completed {
+        assistant_row_id: None,
+    };
+    let msg = "message.complete";
+    for (kind, payload, expected) in [
+        (msg, json!({"error":""}), done.clone()),
+        (
+            msg,
+            json!({"status":"complete","error":" \t "}),
+            done.clone(),
+        ),
+        (
+            "run.completed",
+            json!({"run_id":"r","detail":"finished"}),
+            done.clone(),
+        ),
+        (
+            "run.status",
+            json!({"run_id":"r","status":"interrupted","detail":"stopped"}),
+            State::Interrupted,
+        ),
+        (
+            msg,
+            json!({"status":"canceled","error":"user"}),
+            State::Interrupted,
+        ),
+        (
+            msg,
+            json!({"status":"cancelled","error":"user"}),
+            State::Interrupted,
+        ),
+        (
+            msg,
+            json!({"status":"interrupted","failure_reason":"user"}),
+            State::Interrupted,
+        ),
+    ] {
+        let events = parse_replay_events(
+            &json!([{"type":kind,"session_id":"s1","seq":2,"payload":payload}]),
+        );
+        assert_eq!(events.len(), 1);
+        let mut st = state();
+        apply(&mut st, start("s1", Some("r")));
+        let mut replay = chat(&st, CHAT).clone();
+        apply(&mut st, events[0].1.clone());
+        let result = reconcile_direct_turn(&mut replay, &events, None, 200);
+        assert_eq!(result.state, expected, "{payload}");
+        for record in [chat(&st, CHAT), &replay] {
+            assert!(is_idle(record) && record.messages.is_empty(), "{payload}");
+        }
+        assert!(!reconcile_direct_turn(&mut replay, &events, None, 201).changed);
+    }
+}
+
+#[test]
+fn parsed_failure_after_tools_keeps_reason_and_cannot_end_the_next_turn() {
+    let events = parse_replay_events(&json!([
+        {"type":"tool.call","session_id":"s1","seq":2,"payload":{"name":"lookup","call_id":"t"}},
+        {"type":"message.complete","session_id":"s1","seq":3,"payload":{"status":"complete","error":"  ","failure_reason":" offline "}}
+    ]));
+    assert_eq!(events.len(), 2);
+    let mut st = state();
+    apply(&mut st, start("s1", None));
+    let mut replay = chat(&st, CHAT).clone();
+    for (_, event) in &events {
+        apply(&mut st, event.clone());
+    }
+    let result = reconcile_direct_turn(&mut replay, &events, None, 200);
+    assert!(matches!(
+        result.state,
+        State::Failed {
+            partial_side_effects: true,
+            ..
+        }
+    ));
+    for record in [chat(&st, CHAT), &replay] {
+        let failures: Vec<_> = record
+            .messages
+            .iter()
+            .filter(|row| row.event_kind == "turn.failed")
+            .collect();
+        assert_eq!(failures.len(), 1);
+        let failure = failures[0].failure.as_ref().unwrap();
+        assert_eq!(failure.failure_reason.as_deref(), Some("offline"));
+        assert!(failure.partial);
+        assert_eq!(failure.tool_count, Some(1));
+    }
+    apply(&mut st, start("s1", Some("next")));
+    apply(&mut st, events[1].1.clone());
+    assert!(chat(&st, CHAT).running);
 }

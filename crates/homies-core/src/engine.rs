@@ -110,6 +110,10 @@ impl HomiesEngine {
                 self.disconnect_gateway(&gateway_id).await?;
             }
             CoreCommand::RefreshAll => self.refresh_all_gateways().await?,
+            CoreCommand::SetIncludeHiddenSessions { include_hidden } => {
+                self.handle_set_include_hidden_sessions(include_hidden)
+                    .await?;
+            }
             CoreCommand::SetupGatewayMultiplayer {
                 gateway_id,
                 profile,

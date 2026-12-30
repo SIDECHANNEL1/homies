@@ -255,8 +255,11 @@ fn failed_completion_without_text_shows_one_notice() {
     assert_eq!(notice.text, "Turn failed: quota exceeded");
     assert_eq!(
         (notice.role.as_str(), notice.event_kind.as_str()),
-        ("system", "service")
+        ("system", "turn.failed")
     );
+    let failure = notice.failure.as_ref().unwrap();
+    assert_eq!(failure.failure_reason.as_deref(), Some("quota exceeded"));
+    assert!(!failure.partial);
     assert_eq!(chat.last_preview.as_deref(), Some(notice.text.as_str()));
 
     // Delivered again, even after the prompt row was confirmed: still one notice.
