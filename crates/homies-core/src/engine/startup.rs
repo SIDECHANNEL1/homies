@@ -9,8 +9,9 @@ use homies_security::{KeyStore, MasterKey};
 use tokio::sync::{broadcast, Mutex as AsyncMutex, RwLock};
 use tokio::time::{interval, MissedTickBehavior};
 
-use super::{ConnectedGateway, HomiesEngine};
+use super::{gateway_cf_secret_account, gateway_secret_account, ConnectedGateway, HomiesEngine};
 use crate::dto::{AppStateSnapshot, CoreEvent};
+use crate::engine_gateways::is_loopback_url;
 use crate::error::CoreResult;
 use crate::state::{AppState, GatewayRuntimeState};
 use crate::store::LocalIndexStore;
@@ -65,12 +66,27 @@ impl HomiesEngine {
         let known_identities = store.load_gateway_identities()?;
         for endpoint in store.load_agent_endpoints()? {
             let id = endpoint.id.clone();
+            let loopback = is_loopback_url(&endpoint.base_http_url);
+            let has_stored_secret = keystore
+                .get_secret(&gateway_secret_account(&id))
+                .ok()
+                .flatten()
+                .is_some_and(|s| !s.trim().is_empty());
+            let has_cf_access_secret = endpoint.cf_access_client_id.is_some()
+                && keystore
+                    .get_secret(&gateway_cf_secret_account(&id))
+                    .ok()
+                    .flatten()
+                    .is_some_and(|s| !s.trim().is_empty());
             fleet.upsert(endpoint)?;
             initial_state.gateways.insert(
                 id.clone(),
                 GatewayRuntimeState {
                     last_known_instance_id: known_identities.get(&id).cloned(),
                     endpoint_id: id,
+                    loopback,
+                    has_stored_secret,
+                    has_cf_access_secret,
                     ..Default::default()
                 },
             );
@@ -91,6 +107,7 @@ impl HomiesEngine {
         let engine = Self {
             gateway_client,
             fleet: Mutex::new(fleet),
+            gateway_commands: AsyncMutex::new(()),
             connections: AsyncMutex::new(HashMap::new()),
             keystore,
             store: Mutex::new(store),
@@ -217,7 +234,10 @@ impl HomiesEngine {
         for id in ids {
             let eng = Arc::clone(self);
             tasks.push(tokio::spawn(async move {
-                let _ = eng.connect_gateway(&id).await;
+                if let Err(err) = eng.connect_gateway(&id).await {
+                    let clean = homies_hermes::redact_sensitive_error(&err.to_string(), &[]);
+                    tracing::warn!(gateway = %id, error = %clean, "startup auto-connect failed");
+                }
             }));
         }
         for t in tasks {

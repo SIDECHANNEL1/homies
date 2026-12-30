@@ -5,6 +5,7 @@ mod calls_api;
 pub mod client;
 pub mod conduit_api;
 pub mod conduit_types;
+pub mod endpoint_url;
 pub mod error;
 pub mod events;
 pub mod groups_rpc;
@@ -32,6 +33,10 @@ pub use conduit_types::{
     DraftMemberInput, LinksResponse, OwnBotEntry, OwnBotsLinkEntry, OwnBotsResponse,
     RoomApprovalItem, RoomCopy, RoomCopyLogResponse, RoomCopyState, RoomDraft, RoomInvite,
     RoomsIdentity, RoomsSetupState, WaitingItemRaw, WaitingResponse,
+};
+pub use endpoint_url::{
+    canonical_endpoint_destination, parse_conduit_connect_uri_with_mode, redact_sensitive_error,
+    validate_base_http_url,
 };
 pub use error::{HermesError, Result};
 pub use events::{
@@ -68,5 +73,7 @@ pub use ticket::{
     CONDUIT_PLATFORM_HEADER, SESSION_TOKEN_HEADER,
 };
 
+#[cfg(test)]
+mod registry_security_test;
 #[cfg(test)]
 mod strict_compat_ws_test;

@@ -15,6 +15,7 @@ use tokio_tungstenite::tungstenite::http::header::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::auth::{GatewayHttpClient, WsAuth};
+use crate::endpoint_url::redact_sensitive_error;
 use crate::error::{HermesError, Result};
 use crate::io_loop::{
     run_io_loop, wait_for_gateway_ready, IoLoopContext, OutboundCommand, PendingMap,
@@ -27,7 +28,9 @@ use crate::protocol::{
 use crate::registry::AgentEndpoint;
 use crate::rpc_compat::SessionDialect;
 use crate::runtime_rpc::RuntimeDescription;
-use crate::ticket::{build_http_client, ensure_rustls_provider, mint_gateway_ticket};
+use crate::ticket::{
+    build_http_client, classify_ws_connect_error, ensure_rustls_provider, mint_gateway_ticket,
+};
 
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -116,13 +119,12 @@ impl GatewayClient {
             }
         };
 
-        let mut request = ws_url
-            .as_str()
-            .into_client_request()
-            .map_err(|err| HermesError::InvalidEndpoint(err.to_string()))?;
+        let mut request = ws_url.as_str().into_client_request().map_err(|err| {
+            HermesError::InvalidEndpoint(redact_sensitive_error(&err.to_string(), &[]))
+        })?;
 
-        let header_value = HeaderValue::from_str(&subprotocols).map_err(|err| {
-            HermesError::Protocol(format!("invalid Sec-WebSocket-Protocol header: {err}"))
+        let header_value = HeaderValue::from_str(&subprotocols).map_err(|_| {
+            HermesError::Protocol("invalid Sec-WebSocket-Protocol header".to_string())
         })?;
         request
             .headers_mut()
@@ -159,15 +161,14 @@ impl GatewayClient {
         }
 
         let ws_url = endpoint.ws_url_with_query("ticket", clean_ticket)?;
-        let mut request = ws_url
-            .as_str()
-            .into_client_request()
-            .map_err(|err| HermesError::InvalidEndpoint(err.to_string()))?;
+        let mut request = ws_url.as_str().into_client_request().map_err(|err| {
+            HermesError::InvalidEndpoint(redact_sensitive_error(&err.to_string(), &[]))
+        })?;
 
         let subprotocols =
             format!("{GATEWAY_SUBPROTOCOL}, {GATEWAY_TICKET_SUBPROTOCOL_PREFIX}{clean_ticket}");
-        let header_value = HeaderValue::from_str(&subprotocols).map_err(|err| {
-            HermesError::Protocol(format!("invalid Sec-WebSocket-Protocol header: {err}"))
+        let header_value = HeaderValue::from_str(&subprotocols).map_err(|_| {
+            HermesError::Protocol("invalid Sec-WebSocket-Protocol header".to_string())
         })?;
         request
             .headers_mut()
@@ -186,7 +187,7 @@ impl GatewayClient {
             timeout(self.config.handshake_timeout, connect_async(request))
                 .await
                 .map_err(|_| HermesError::Timeout)?
-                .map_err(|err| HermesError::WebSocket(err.to_string()))?;
+                .map_err(classify_ws_connect_error)?;
 
         if let Some(selected) = http_response.headers().get(SEC_WEBSOCKET_PROTOCOL_HEADER) {
             let negotiated = selected.to_str().map_err(|err| {

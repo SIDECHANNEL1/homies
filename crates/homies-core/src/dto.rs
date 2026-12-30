@@ -2,7 +2,8 @@
 
 pub use crate::dto_commands::{AttachmentInput, CoreCommand, CoreEvent, GroupMemberSpec};
 pub use crate::dto_views::{
-    AppStateSnapshot, AttachmentView, ConversationKind, FleetHealth, GatewayView,
-    GroupCreationProgress, RoomTransportKind, ToolEventView, UnifiedConversationSummary,
-    UnifiedMessage, UnifiedRoomMember, WaitingItemKind, WaitingItemView,
+    AppStateSnapshot, AttachmentView, ConversationKind, FleetHealth, GatewaySaveOutcome,
+    GatewayTestResult, GatewayView, GroupCreationProgress, RoomTransportKind, ToolEventView,
+    UnifiedConversationSummary, UnifiedMessage, UnifiedRoomMember, WaitingItemKind,
+    WaitingItemView,
 };

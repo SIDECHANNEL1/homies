@@ -8,6 +8,8 @@ pub mod network;
 pub mod vault;
 
 pub use error::{SecurityError, SecurityResult};
+/// The zeroizing string returned by `KeyStore::get_secret`.
+pub type StoredSecret = zeroize::Zeroizing<String>;
 pub use file_keystore::{
     resolve_keystore_backend, FileKeyStore, KeyStoreBackend, FILE_KEYSTORE_DIR_NAME,
     KEYSTORE_BACKEND_ENV,
