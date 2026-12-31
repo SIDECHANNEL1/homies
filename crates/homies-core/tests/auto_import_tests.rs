@@ -301,6 +301,8 @@ async fn auto_import_discovers_local_hermes_and_conduit_hosts_and_redacts_secret
         .iter()
         .find(|g| g.gateway_id == "conduit-node")
         .unwrap();
+    assert!(connected_v10.enabled);
     assert!(connected_v10.connected);
+    assert!(connected_v10.has_stored_secret);
     assert!(connected_v10.last_error.is_none());
 }

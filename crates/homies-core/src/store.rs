@@ -173,6 +173,14 @@ impl LocalIndexStore {
         Ok(out)
     }
 
+    pub(crate) fn delete_gateway(&self, id: &str) -> CoreResult<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        self.delete_agent_endpoint(id)?;
+        self.delete_gateway_identity(id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn delete_agent_endpoint(&self, agent_id: &str) -> CoreResult<()> {
         self.conn.execute(
             "DELETE FROM agent_endpoints WHERE agent_id = ?1",
@@ -204,6 +212,23 @@ impl LocalIndexStore {
             return Ok(());
         }
         identities.insert(gateway_id.to_string(), instance_id.to_string());
+        let sealed = self.seal_json(GATEWAY_IDENTITIES_AAD, &identities)?;
+        self.conn.execute(
+            "INSERT INTO app_meta (meta_key, payload_hmx1, updated_at)
+             VALUES ('gateway_identities', ?1, ?2)
+             ON CONFLICT(meta_key) DO UPDATE SET
+                payload_hmx1 = excluded.payload_hmx1,
+                updated_at = excluded.updated_at",
+            params![sealed, now_unix_secs()],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_gateway_identity(&self, gateway_id: &str) -> CoreResult<()> {
+        let mut identities = self.load_gateway_identities()?;
+        if identities.remove(gateway_id).is_none() {
+            return Ok(());
+        }
         let sealed = self.seal_json(GATEWAY_IDENTITIES_AAD, &identities)?;
         self.conn.execute(
             "INSERT INTO app_meta (meta_key, payload_hmx1, updated_at)

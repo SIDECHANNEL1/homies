@@ -1,0 +1,220 @@
+/* Settings Gateways Overview, Endpoint Cards, Detail Drawers & Guided Forms */
+
+.settings-fleet-summary {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.settings-metric-tile {
+  padding: 9px 11px;
+  border-radius: var(--radius-row);
+  border: 1px solid var(--border-subtle);
+  background: var(--fill-1);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.settings-metric-value {
+  font-family: var(--font-display);
+  font-size: 16px;
+  font-weight: 650;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.settings-metric-label {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.settings-gw-card {
+  border-radius: var(--radius-card);
+  border: 1px solid var(--border-subtle);
+  background: var(--fill-1);
+  box-shadow: var(--island-specular);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  transition: border-color 120ms ease;
+}
+
+.settings-gw-card.attention {
+  border-color: rgba(248, 113, 113, 0.28);
+}
+
+.settings-gw-top {
+  padding: 12px 14px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.settings-gw-identity {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+.settings-gw-bar {
+  width: 3px;
+  height: 32px;
+  border-radius: 2px;
+  background: var(--ok);
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.settings-gw-bar.warn { background: var(--warn); }
+.settings-gw-bar.danger { background: var(--danger); }
+.settings-gw-bar.muted { background: var(--separator-strong); }
+
+.settings-gw-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+
+.settings-gw-url {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings-gw-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.settings-gw-drawer {
+  padding: 11px 14px 13px;
+  border-top: 1px solid var(--separator);
+  background: var(--inset);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.settings-kv-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 16px;
+  font-size: 12px;
+}
+
+.settings-kv-item {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.settings-kv-label {
+  font-size: 10.8px;
+  color: var(--text-muted);
+}
+
+.settings-kv-value {
+  font-family: var(--font-mono);
+  font-size: 11.8px;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings-form-panel {
+  padding: 14px 16px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--separator-strong);
+  background: var(--fill-1);
+  box-shadow: var(--island-specular), var(--control-shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.settings-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.settings-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.settings-field-label {
+  font-size: 11.5px;
+  font-weight: 560;
+  color: var(--text-secondary);
+}
+
+.settings-field-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.settings-notice {
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-control);
+  background: var(--fill-2);
+  font-size: 12px;
+  color: var(--text-primary);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.settings-notice.ok {
+  border-color: rgba(52, 211, 153, 0.34);
+  background: var(--ok-wash);
+}
+
+.settings-notice.warn {
+  border-color: rgba(245, 158, 11, 0.34);
+  background: var(--warn-wash);
+}
+
+.settings-notice.error {
+  border-color: rgba(248, 113, 113, 0.36);
+  background: var(--danger-wash);
+}
+
+@media (max-width: 720px) {
+  .settings-fleet-summary {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 520px) {
+  .settings-form-grid,
+  .settings-kv-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .settings-row,
+  .settings-gw-top {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .settings-gw-actions {
+    justify-content: flex-start;
+  }
+}

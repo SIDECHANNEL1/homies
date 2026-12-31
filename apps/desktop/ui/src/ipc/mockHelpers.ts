@@ -8,7 +8,11 @@ import type {
   UnifiedMessage,
 } from "../types/core";
 
-export function createRegisteredGateway(endpoint: AgentEndpoint): GatewayView {
+export function createRegisteredGateway(
+  endpoint: AgentEndpoint,
+  _hasSecret = false,
+  _hasCfAccessSecret = false,
+): GatewayView {
   return {
     gateway_id: endpoint.id,
     display_name: endpoint.display_name,

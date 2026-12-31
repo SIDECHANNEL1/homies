@@ -10,6 +10,8 @@ mod dto_commands_debug;
 mod dto_views;
 pub mod engine;
 mod engine_config;
+mod engine_gateway_actions;
+mod engine_gateway_ops;
 mod engine_gateways;
 mod engine_groups;
 mod engine_history;
@@ -24,6 +26,7 @@ mod engine_turn_reconcile;
 mod engine_waiting;
 mod engine_ws_events;
 pub mod error;
+mod gateway_credentials;
 pub mod group_orchestrator;
 mod history_failure;
 mod history_parse;
@@ -49,9 +52,9 @@ pub use homies_security;
 pub use direct_waiting::server_request_to_waiting_item;
 pub use dto::{
     AppStateSnapshot, AttachmentInput, AttachmentView, ConversationKind, CoreCommand, CoreEvent,
-    FleetHealth, GatewayView, GroupCreationProgress, GroupMemberSpec, RoomTransportKind,
-    ToolEventView, UnifiedConversationSummary, UnifiedMessage, UnifiedRoomMember, WaitingItemKind,
-    WaitingItemView,
+    FleetHealth, GatewaySaveOutcome, GatewayTestResult, GatewayView, GroupCreationProgress,
+    GroupMemberSpec, RoomTransportKind, ToolEventView, UnifiedConversationSummary, UnifiedMessage,
+    UnifiedRoomMember, WaitingItemKind, WaitingItemView,
 };
 pub use engine::HomiesEngine;
 pub use engine_identity::{IdentityFileKind, IdentityFileReadResult, IdentityFileWriteResult};
@@ -73,3 +76,5 @@ pub use turn_reconcile::{
 
 #[cfg(test)]
 mod compat_history_test;
+#[cfg(test)]
+mod gateway_security_test;
