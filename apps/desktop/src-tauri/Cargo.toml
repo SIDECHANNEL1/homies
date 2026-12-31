@@ -29,15 +29,16 @@ tauri = { version = "2.13.0", features = ["protocol-asset", "macos-private-api"]
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-window-vibrancy = "0.8.1"
 
 [dev-dependencies]
 tempfile.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
+window-vibrancy = "0.8.1"
 windows-version = "0.1.7"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+window-vibrancy = "0.8.1"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
   "std",
