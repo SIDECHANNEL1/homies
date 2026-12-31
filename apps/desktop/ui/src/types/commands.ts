@@ -183,5 +183,6 @@ export type CoreEvent =
       paired: boolean;
     }
   | { event: "call_state_changed"; gateway_id: string; call_id: string; state: string }
+  | { event: "attachment_read"; path: string; mime: string; data_url: string }
   | { event: "gateway_tested"; result: GatewayTestResult }
   | { event: "gateway_saved"; outcome: GatewaySaveOutcome };

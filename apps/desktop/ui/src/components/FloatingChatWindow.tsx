@@ -10,11 +10,16 @@ import type {
 import { CallHud } from "./CallHud";
 import { CallSheet } from "./CallSheet";
 import { ChatTimeline } from "./ChatTimeline";
+import { NewChatModal } from "./NewChatModal";
 
 interface FloatingChatWindowProps {
   snapshot: AppStateSnapshot;
   targetConvId: string;
   openConversation: UnifiedConversationSummary | null;
+  isPendingComposition?: boolean;
+  newChatOpen?: boolean;
+  newChatInitialGatewayId?: string;
+  newChatNotice?: string | null;
   replyTarget: UnifiedMessage | null;
   reasoningExpandedById: Record<string, boolean>;
   searchOpen: boolean;
@@ -23,6 +28,7 @@ interface FloatingChatWindowProps {
   activeCall: ActiveCall | null;
   outgoingCall: OutgoingCall | null;
   incomingCall: IncomingCall | null;
+  onCloseNewChat?: () => void;
   onToggleReasoning: (id: string, defaultOpen?: boolean) => void;
   onSetReplyTarget: (msg: UnifiedMessage | null) => void;
   onOpenSearch: () => void;
@@ -45,6 +51,10 @@ export function FloatingChatWindow({
   snapshot,
   targetConvId,
   openConversation,
+  isPendingComposition = false,
+  newChatOpen = false,
+  newChatInitialGatewayId,
+  newChatNotice = null,
   replyTarget,
   reasoningExpandedById,
   searchOpen,
@@ -53,6 +63,7 @@ export function FloatingChatWindow({
   activeCall,
   outgoingCall,
   incomingCall,
+  onCloseNewChat,
   onToggleReasoning,
   onSetReplyTarget,
   onOpenSearch,
@@ -70,26 +81,27 @@ export function FloatingChatWindow({
   onDispatch,
   onDispatchStrict,
 }: FloatingChatWindowProps) {
+  const showLoadedMessages =
+    !isPendingComposition && snapshot.open_conversation_id === targetConvId;
+
   return (
     <div className="floating-chat-shell" data-testid="floating-chat-window">
       <ChatTimeline
         conversation={openConversation}
         gateways={snapshot.gateways}
-        messages={
-          snapshot.open_conversation_id === targetConvId ? snapshot.open_messages : []
-        }
-        hasMoreHistory={snapshot.open_has_more}
-        streamingThinking={snapshot.open_streaming_thinking}
-        streamingText={snapshot.open_streaming_text}
-        toolEvents={snapshot.open_tool_events}
-        waitingItems={snapshot.waiting_items}
+        messages={showLoadedMessages ? snapshot.open_messages : []}
+        hasMoreHistory={showLoadedMessages ? snapshot.open_has_more : false}
+        streamingThinking={showLoadedMessages ? snapshot.open_streaming_thinking : ""}
+        streamingText={showLoadedMessages ? snapshot.open_streaming_text : ""}
+        toolEvents={showLoadedMessages ? snapshot.open_tool_events : []}
+        waitingItems={isPendingComposition ? [] : snapshot.waiting_items}
         replyTarget={replyTarget}
         reasoningExpandedById={reasoningExpandedById}
         onToggleReasoning={onToggleReasoning}
         onSetReplyTarget={onSetReplyTarget}
         searchOpen={searchOpen}
         paletteOpen={false}
-        modalOpen={Boolean(incomingCall)}
+        modalOpen={Boolean(incomingCall) || newChatOpen}
         onOpenSearch={onOpenSearch}
         onCloseSearch={onCloseSearch}
         inspectorOpen={false}
@@ -116,6 +128,14 @@ export function FloatingChatWindow({
         call={incomingCall}
         onAccept={onAcceptCall}
         onDecline={onDeclineCall}
+      />
+      <NewChatModal
+        open={newChatOpen}
+        gateways={snapshot.gateways}
+        initialGatewayId={newChatInitialGatewayId}
+        notice={newChatNotice}
+        onClose={() => onCloseNewChat?.()}
+        onDispatch={onDispatchStrict ?? onDispatch}
       />
     </div>
   );

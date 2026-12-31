@@ -1,14 +1,10 @@
-import { useMemo } from "react";
 import type { RenderMode, ThemeMode } from "../ipc/bridge";
 import type { CoreCommand, FleetHealth, GatewayView, ScopeFilter } from "../types/core";
-import { resolveProfileAvatar } from "../utils/avatars";
-import { dedupeGateways } from "../utils/gateways";
-import { Avatar } from "./Avatar";
+import { IconSettings } from "./ActionIcons";
 import { HomiesMark } from "./HomiesMark";
 import {
   IconBell,
   IconChats,
-  IconFolder,
   IconGlass,
   IconLock,
   IconMoon,
@@ -22,7 +18,7 @@ import {
 interface GatewayRailProps {
   gateways: GatewayView[];
   scopeFilter: ScopeFilter;
-  gatewayFilterId: string | null;
+  gatewayFilterId?: string | null;
   health: FleetHealth;
   theme: ThemeMode;
   renderMode: RenderMode;
@@ -30,8 +26,10 @@ interface GatewayRailProps {
   onCycleTheme: () => void;
   onToggleRenderMode: () => void;
   onSelectScope: (scope: ScopeFilter) => void;
-  onSelectGatewayFilter: (gatewayId: string | null) => void;
+  onSelectGatewayFilter?: (gatewayId: string | null) => void;
   onOpenGateways: () => void;
+  onOpenSettings?: () => void;
+  settingsOpen?: boolean;
   onOpenNewGroup: () => void;
   onDispatch: (command: CoreCommand) => Promise<void>;
 }
@@ -44,9 +42,7 @@ function themeLabel(theme: ThemeMode): string {
 }
 
 export function GatewayRail({
-  gateways,
   scopeFilter,
-  gatewayFilterId,
   health,
   theme,
   renderMode,
@@ -54,8 +50,9 @@ export function GatewayRail({
   onCycleTheme,
   onToggleRenderMode,
   onSelectScope,
-  onSelectGatewayFilter,
   onOpenGateways,
+  onOpenSettings,
+  settingsOpen = false,
   onOpenNewGroup,
   onDispatch,
 }: GatewayRailProps) {
@@ -68,7 +65,7 @@ export function GatewayRail({
           ? IconGlass
           : IconOled;
 
-  const railGateways = useMemo(() => dedupeGateways(gateways), [gateways]);
+  const primaryActive = scopeFilter === "dirty_box";
   // In the glass theme active indicators are dark insets, not glass islands.
   const registerActiveIslands = theme !== "glass";
 
@@ -95,32 +92,16 @@ export function GatewayRail({
 
         <button
           type="button"
-          className={scopeFilter === "all" ? "rail-tab-btn active" : "rail-tab-btn"}
-          data-glass-island={registerActiveIslands && scopeFilter === "all" ? "active-rail-tab" : undefined}
-          data-glass-layer={registerActiveIslands && scopeFilter === "all" ? "2" : undefined}
+          className={primaryActive ? "rail-tab-btn active" : "rail-tab-btn"}
+          data-glass-island={registerActiveIslands && primaryActive ? "active-rail-tab" : undefined}
+          data-glass-layer={registerActiveIslands && primaryActive ? "2" : undefined}
           data-glass-variant="pill"
-          data-glass-interactive={registerActiveIslands && scopeFilter === "all" ? "true" : undefined}
-          aria-label="All conversations"
-          aria-pressed={scopeFilter === "all"}
-          title="All conversations"
-          data-tooltip="All"
-          onClick={() => onSelectScope("all")}
-        >
-          <IconFolder size={21} />
-        </button>
-
-        <button
-          type="button"
-          className={scopeFilter === "direct" ? "rail-tab-btn active" : "rail-tab-btn"}
-          data-glass-island={registerActiveIslands && scopeFilter === "direct" ? "active-rail-tab" : undefined}
-          data-glass-layer={registerActiveIslands && scopeFilter === "direct" ? "2" : undefined}
-          data-glass-variant="pill"
-          data-glass-interactive={registerActiveIslands && scopeFilter === "direct" ? "true" : undefined}
-          aria-label="Direct chats"
-          aria-pressed={scopeFilter === "direct"}
-          title="Direct chats"
+          data-glass-interactive={registerActiveIslands && primaryActive ? "true" : undefined}
+          aria-label="All chats"
+          aria-pressed={primaryActive}
+          title="All chats"
           data-tooltip="Chats"
-          onClick={() => onSelectScope("direct")}
+          onClick={() => onSelectScope("dirty_box")}
         >
           <IconChats size={21} />
         </button>
@@ -172,40 +153,7 @@ export function GatewayRail({
 
         <div className="rail-divider" role="separator" />
 
-        <div className="rail-group" role="group" aria-label="Gateway Filters">
-          {railGateways.map((gw) => {
-            const active = gatewayFilterId === gw.gateway_id;
-            const barClass = gw.last_error
-              ? "health-bar-seg error"
-              : gw.connected
-                ? "health-bar-seg"
-                : "health-bar-seg warn";
-            return (
-              <button
-                key={gw.gateway_id}
-                type="button"
-                className={active ? "rail-gw-btn active" : "rail-gw-btn"}
-                data-glass-island={registerActiveIslands && active ? "active-gw-tab" : undefined}
-                data-glass-layer={registerActiveIslands && active ? "2" : undefined}
-                data-glass-variant="pill"
-                data-glass-interactive={registerActiveIslands && active ? "true" : undefined}
-                title={`${gw.display_name} (${gw.connected ? "LIVE" : "OFFLINE"})`}
-                data-tooltip={`${gw.display_name} · ${gw.connected ? "LIVE" : "OFFLINE"}`}
-                aria-label={`Filter by ${gw.display_name}`}
-                aria-pressed={active}
-                onClick={() => onSelectGatewayFilter(active ? null : gw.gateway_id)}
-              >
-                <Avatar
-                  src={resolveProfileAvatar(gateways, gw.gateway_id, "default")}
-                  name={gw.display_name}
-                  seed={gw.gateway_id}
-                  size="sm"
-                  ariaLabel={`${gw.display_name} avatar`}
-                />
-                <span className={barClass} aria-hidden="true" />
-              </button>
-            );
-          })}
+        <div className="rail-group" role="group" aria-label="Workspace Actions">
           <button
             type="button"
             className="rail-icon-btn"
@@ -267,6 +215,18 @@ export function GatewayRail({
           onClick={onCycleTheme}
         >
           <ThemeIcon size={18} />
+        </button>
+
+        <button
+          type="button"
+          className={settingsOpen ? "rail-icon-btn active" : "rail-icon-btn"}
+          title="Settings (⌘,)"
+          data-tooltip="Settings"
+          aria-label="Open Settings"
+          aria-pressed={settingsOpen}
+          onClick={onOpenSettings ?? onOpenGateways}
+        >
+          <IconSettings size={18} />
         </button>
 
         <button

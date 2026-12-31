@@ -38,7 +38,7 @@ describe("Lock screen and right-pane inspector", () => {
     expect(commandsOf(bridge, "update_room_member_choices")).toHaveLength(1);
 
     const sidebar = screen.getByLabelText("Conversations");
-    fireEvent.click(within(sidebar).getByText("m1n1 Workspace"));
+    fireEvent.click(within(sidebar).getByText("atlas Workspace"));
     expect(await within(inspector).findByText("Protocol Reviewer")).toBeInTheDocument();
     fireEvent.click(within(inspector).getByRole("button", { name: "Tail Output" }));
     expect(commandsOf(bridge, "tail_subagent")).toHaveLength(1);

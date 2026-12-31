@@ -7,14 +7,16 @@ describe("Multiplayer @mentions, IME guard, waiting cards, and modals", () => {
     const { bridge } = await renderApp();
 
     const composerInput = screen.getByLabelText("Message composer") as HTMLTextAreaElement;
-    fireEvent.change(composerInput, { target: { value: "@m" } });
+    fireEvent.change(composerInput, { target: { value: "@" } });
 
     const listbox = await screen.findByRole("listbox", { name: "Mention bot suggestions" });
-    expect(within(listbox).getByText("@m1n1")).toBeInTheDocument();
-    expect(within(listbox).getByText("@meari")).toBeInTheDocument();
+    expect(within(listbox).getByText("@atlas")).toBeInTheDocument();
+    fireEvent.change(composerInput, { target: { value: "@m" } });
+    expect(within(listbox).queryByText("@atlas")).toBeNull();
+    expect(within(listbox).getByText("@maple")).toBeInTheDocument();
 
-    fireEvent.click(within(listbox).getByText("@meari"));
-    expect(composerInput.value).toBe("@meari ");
+    fireEvent.click(within(listbox).getByText("@maple"));
+    expect(composerInput.value).toBe("@maple ");
 
     fireEvent.keyDown(composerInput, {
       key: "Enter",
@@ -25,7 +27,7 @@ describe("Multiplayer @mentions, IME guard, waiting cards, and modals", () => {
 
     fireEvent.keyDown(composerInput, { key: "Enter" });
     const timeline = screen.getByRole("region", { name: "Chat Timeline" });
-    const mentions = await within(timeline).findAllByText("@meari");
+    const mentions = await within(timeline).findAllByText("@maple");
     expect(mentions.length).toBeGreaterThanOrEqual(3);
     expect(commandsOf(bridge, "send_message")).toHaveLength(1);
   });
@@ -43,7 +45,7 @@ describe("Multiplayer @mentions, IME guard, waiting cards, and modals", () => {
     ).not.toBeInTheDocument();
 
     const sidebar = screen.getByLabelText("Conversations");
-    fireEvent.click(within(sidebar).getByText("m1n1 Workspace"));
+    fireEvent.click(within(sidebar).getByText("atlas Workspace"));
     const clarifyCard = await screen.findByRole("region", {
       name: "Select release build target",
     });
@@ -70,22 +72,28 @@ describe("Multiplayer @mentions, IME guard, waiting cards, and modals", () => {
     expect(await within(sidebar).findByText("Release War Room")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Manage Gateways" }));
-    const gwDialog = await screen.findByRole("dialog", { name: "Manage Gateways" });
+    const gwDialog = await screen.findByRole("dialog", { name: "Settings" });
+    fireEvent.click(within(gwDialog).getByRole("button", { name: "Import Link" }));
     fireEvent.change(within(gwDialog).getByLabelText("Conduit connect URI"), {
-      target: { value: "conduit://connect?url=https://edge.example&username=vvx&password=pw" },
+      target: { value: "conduit://connect?url=https%3A%2F%2Fedge.example&username=operator&password=pw" },
     });
-    fireEvent.click(within(gwDialog).getByRole("button", { name: "Import" }));
+    fireEvent.change(within(gwDialog).getByLabelText("Import display name"), {
+      target: { value: "Imported Edge" },
+    });
+    fireEvent.click(within(gwDialog).getByRole("button", { name: "Import & Connect" }));
 
+    expect(await within(gwDialog).findByRole("article", { name: "Gateway Imported Edge" })).toBeInTheDocument();
     expect(commandsOf(bridge, "import_conduit_uri")).toHaveLength(1);
-    expect(await within(gwDialog).findAllByText("imported-gw")).not.toHaveLength(0);
 
-    fireEvent.click(within(gwDialog).getByRole("button", { name: "Auto-Import Local / Conduit" }));
+    fireEvent.click(within(gwDialog).getByRole("button", { name: "Auto-Import Local" }));
+    const local = await within(gwDialog).findByRole("article", { name: "Gateway Willow" });
     expect(commandsOf(bridge, "auto_import_local")).toHaveLength(1);
-    expect(await within(gwDialog).findAllByText("Yumeko")).not.toHaveLength(0);
 
-    const passField = within(gwDialog).getByLabelText("Password or token for Yumeko");
+    fireEvent.click(within(local).getByRole("button", { name: "Re-auth" }));
+    const passField = within(local).getByLabelText("New password or token for Willow");
     fireEvent.change(passField, { target: { value: "demo-secret-123" } });
-    fireEvent.click(within(gwDialog).getByRole("button", { name: "Sign In" }));
+    fireEvent.click(within(local).getByRole("button", { name: "Verify & Save" }));
     expect(commandsOf(bridge, "update_gateway_secret")).toHaveLength(1);
+    expect(await within(local).findByRole("button", { name: "Disconnect" })).toBeInTheDocument();
   });
 });
